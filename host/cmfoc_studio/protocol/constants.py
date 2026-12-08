@@ -52,6 +52,7 @@ FAULT_NAMES = {
     9: "ENC_LOSS",
     10: "ENC_CAL",
     11: "OVERSPEED",
+    12: "SMO_LOCK",
 }
 
 SENSOR_NAMES = {

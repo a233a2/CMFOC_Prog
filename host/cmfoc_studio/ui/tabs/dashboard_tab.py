@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...protocol.constants import BoardTelemetry, FAULT_NAMES, MODE_NAMES, STATE_NAMES
+from ...protocol.constants import BoardTelemetry, FAULT_NAMES, MODE_NAMES, SENSOR_NAMES, STATE_NAMES
 from ..theme import M1_CYAN, M2_AMBER
 from ..widgets.dial_gauge import RotorDialGauge
 from ..widgets.osc_scope import OscilloscopeWidget
@@ -231,7 +231,7 @@ class AxisControlCard(QFrame):
         elif mode == "OPEN":
             self._send(f"OPEN {self._ax} 1.50 {val:.2f}")
         elif mode == "MIT":
-            self._send(f"MIT {self._ax} {val:.3f} 0.0 0.04 0.001 0.0")
+            self._send(f"MIT {self._ax} {val:.3f} 0.0 0.04 0.0006 0.0")
 
     def _on_start(self) -> None:
         mode = self._cmb_mode.currentText()
@@ -256,8 +256,15 @@ class AxisControlCard(QFrame):
             self._lbl_state.style().unpolish(self._lbl_state)
             self._lbl_state.style().polish(self._lbl_state)
 
-        cal_txt = "已校准" if a.enc_cal else ("无编码器" if not a.enc_ok else "待校准")
-        cal_cls = "PillOk" if a.enc_cal else ("PillFault" if not a.enc_ok else "PillWarn")
+        stype = a.sensor_type
+        sname = SENSOR_NAMES.get(stype, "?")
+        if stype == 3:
+            cal_txt = "无感 SMO"
+            cal_cls = "PillOk"
+        else:
+            st_tag = "已校准" if a.enc_cal else ("无编码器" if not a.enc_ok else "待校准")
+            cal_txt = f"{sname} · {st_tag}"
+            cal_cls = "PillOk" if a.enc_cal else ("PillFault" if not a.enc_ok else "PillWarn")
         self._lbl_cal.setText(cal_txt)
         if self._lbl_cal.property("class") != cal_cls:
             self._lbl_cal.setProperty("class", cal_cls)

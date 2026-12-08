@@ -18,7 +18,9 @@ from cmfoc_studio.protocol.can_link import (
     unpack_mit_fb,
 )
 from cmfoc_studio.protocol.constants import (
+    FAULT_NAMES,
     PROTO_VER_BYTE,
+    SENSOR_NAMES,
     STATE_NAMES,
     SYNC_0,
     SYNC_1,
@@ -120,6 +122,28 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(STATE_NAMES[7], "FRIC_CAL")
         self.assertEqual(STATE_NAMES[8], "DT_CAL")
         self.assertEqual(STATE_NAMES[9], "STEP_CAP")
+
+    def test_phase4_sensorless_and_fault_codes(self) -> None:
+        self.assertEqual(FAULT_NAMES[12], "SMO_LOCK")
+        self.assertEqual(SENSOR_NAMES[0], "AS5600")
+        self.assertEqual(SENSOR_NAMES[1], "SPI")
+        self.assertEqual(SENSOR_NAMES[2], "ABZ")
+        self.assertEqual(SENSOR_NAMES[3], "SENSORLESS")
+
+        # Verify mixed-mode sensor_type bitfield decoding (M1=AS5600, M2=SENSORLESS)
+        ax1 = (4, 0, 3, 0x07 | (0 << 4), 1024, 300, 10, 120, 125, 100, 850, 200, 3000, 3000, 0, 0, 120, 0)
+        ax2 = (4, 0, 3, 0x07 | (3 << 4), 0, 250, 0, 20, 20, 0, 1800, 300, -5000, -5000, 0, 0, 150, 0)
+        payload = TELEM_STRUCT.pack(42, 9000, 23950, 235, 242, 0x0F, *ax1, *ax2)
+        pkt = unpack_telem_payload(payload, 0.0)
+        self.assertEqual(pkt.axes[0].sensor_type, 0)
+        self.assertEqual(pkt.axes[1].sensor_type, 3)
+
+    def test_mit_2208_low_kd_precision(self) -> None:
+        r = MIT_PRESETS["2208"]
+        cmd = pack_mit_cmd(r, 0.5, 0.0, 0.08, 0.0007, 0.0)
+        kd_u = (cmd[5] << 4) | (cmd[6] >> 4)
+        kd_back = kd_u * r.kd_max / 4095.0
+        self.assertAlmostEqual(kd_back, 0.0007, delta=1e-5)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,8 @@ class TuningTab(QWidget):
         grid.addWidget(self._build_current_card(), 0, 1)
         grid.addWidget(self._build_speed_pos_card(), 1, 0)
         grid.addWidget(self._build_observer_limit_card(), 1, 1)
-        grid.setRowStretch(2, 1)
+        grid.addWidget(self._build_smo_abz_card(), 2, 0, 1, 2)
+        grid.setRowStretch(3, 1)
 
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
@@ -117,10 +118,10 @@ class TuningTab(QWidget):
         g.setVerticalSpacing(8)
 
         self._cmb_sensor = QComboBox()
-        self._cmb_sensor.addItem("AS5600 (I2C 12-bit 磁编码器) — 已就绪", "AS5600")
-        self._cmb_sensor.addItem("SPI 磁编码器 (MT6701/AS5048A) — Phase 4", "SPI")
-        self._cmb_sensor.addItem("ABZ 32-bit 伺服编码器 (CMFOC 3.1) — Phase 4", "ABZ")
-        self._cmb_sensor.addItem("无感 SMO 滑模观测器 — Phase 4", "SENSORLESS")
+        self._cmb_sensor.addItem("AS5600 (I2C 12-bit 磁编码器 · 3.0/3.1)", "AS5600")
+        self._cmb_sensor.addItem("无感 SMO 滑模观测器 + PLL (双向自启动)", "SENSORLESS")
+        self._cmb_sensor.addItem("SPI0 14-bit 磁编码器 (MT6701 / AS5048A)", "SPI")
+        self._cmb_sensor.addItem("ABZ 32-bit 硬件伺服编码器 (CMFOC 3.1)", "ABZ")
 
         self._spn_pp = QSpinBox()
         self._spn_pp.setRange(1, 64)
@@ -360,6 +361,73 @@ class TuningTab(QWidget):
         lay.addLayout(row)
         return f
 
+    def _build_smo_abz_card(self) -> QFrame:
+        f, lay = self._card(
+            "无感 SMO 滑模观测器 & CMFOC 3.1 伺服 ABZ 配置",
+            "无感模式支持 SPEED / TORQUE 双向自动过零换向（需停机切换反馈源）；ABZ 支持 32-bit 硬件 4 倍频计数（如 Kinco 2500 线设 10000 CPR）",
+        )
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_smo_g = QDoubleSpinBox()
+        self._spn_smo_g.setRange(0.8, 24.0)
+        self._spn_smo_g.setDecimals(1)
+        self._spn_smo_g.setSingleStep(0.5)
+        self._spn_smo_g.setSuffix(" V")
+        self._spn_smo_g.setValue(6.0)
+
+        self._spn_smo_i = QDoubleSpinBox()
+        self._spn_smo_i.setRange(0.10, 0.80)
+        self._spn_smo_i.setDecimals(2)
+        self._spn_smo_i.setSingleStep(0.02)
+        self._spn_smo_i.setSuffix(" A")
+        self._spn_smo_i.setValue(0.28)
+
+        self._spn_smo_rpm = QDoubleSpinBox()
+        self._spn_smo_rpm.setRange(60.0, 800.0)
+        self._spn_smo_rpm.setDecimals(0)
+        self._spn_smo_rpm.setSingleStep(20.0)
+        self._spn_smo_rpm.setSuffix(" RPM")
+        self._spn_smo_rpm.setValue(280.0)
+
+        self._spn_smo_pll = QDoubleSpinBox()
+        self._spn_smo_pll.setRange(10.0, 200.0)
+        self._spn_smo_pll.setDecimals(0)
+        self._spn_smo_pll.setSingleStep(2.0)
+        self._spn_smo_pll.setSuffix(" Hz")
+        self._spn_smo_pll.setValue(22.0)
+
+        self._spn_abz_cpr = QSpinBox()
+        self._spn_abz_cpr.setRange(64, 65536)
+        self._spn_abz_cpr.setSingleStep(1000)
+        self._spn_abz_cpr.setSuffix(" CPR")
+        self._spn_abz_cpr.setValue(4000)
+
+        g.addWidget(QLabel("SMO 滑模增益:"), 0, 0)
+        g.addWidget(self._spn_smo_g, 0, 1)
+        g.addWidget(QLabel("SMO 启动电流:"), 0, 2)
+        g.addWidget(self._spn_smo_i, 0, 3)
+        g.addWidget(QLabel("SMO 切入转速:"), 0, 4)
+        g.addWidget(self._spn_smo_rpm, 0, 5)
+        g.addWidget(QLabel("SMO 锁相带宽:"), 1, 0)
+        g.addWidget(self._spn_smo_pll, 1, 1)
+        g.addWidget(QLabel("ABZ 4× 计数 (CPR):"), 1, 2)
+        g.addWidget(self._spn_abz_cpr, 1, 3)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_smo = QPushButton("应用 SMO 参数")
+        btn_smo.setObjectName("PrimaryBtn")
+        btn_smo.clicked.connect(self._apply_smo)
+        btn_abz = QPushButton("应用 ABZ CPR")
+        btn_abz.clicked.connect(self._apply_abz)
+        row.addWidget(btn_smo)
+        row.addWidget(btn_abz)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
     def _apply_motor(self) -> None:
         ax = self._axis_token()
         self._send(
@@ -370,6 +438,18 @@ class TuningTab(QWidget):
     def _apply_sensor(self) -> None:
         ax = self._axis_token()
         self._send(f"SENSOR {ax} {self._cmb_sensor.currentData()}")
+        self._send("PARAMS ALL")
+
+    def _apply_smo(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"SMO {ax} {self._spn_smo_g.value():.1f} {self._spn_smo_i.value():.2f} "
+            f"{self._spn_smo_rpm.value():.0f} {self._spn_smo_pll.value():.0f}"
+        )
+
+    def _apply_abz(self) -> None:
+        ax = self._axis_token()
+        self._send(f"ABZ {ax} {self._spn_abz_cpr.value()}")
 
     def _apply_current(self) -> None:
         ax = self._axis_token()
@@ -441,6 +521,10 @@ class TuningTab(QWidget):
                 return
             kv = _parse_kv(line)
             try:
+                if "sensor" in kv:
+                    idx = self._cmb_sensor.findData(kv["sensor"])
+                    if idx >= 0:
+                        self._cmb_sensor.setCurrentIndex(idx)
                 if "pp" in kv:
                     self._spn_pp.setValue(int(kv["pp"]))
                 if "rs" in kv:
@@ -485,5 +569,15 @@ class TuningTab(QWidget):
                     self._spn_cala.setValue(float(kv["calA"]))
                 if "ff" in kv:
                     self._chk_ff.setChecked(kv["ff"] != "0")
+                if "smo_g" in kv:
+                    self._spn_smo_g.setValue(float(kv["smo_g"]))
+                if "smo_i" in kv:
+                    self._spn_smo_i.setValue(float(kv["smo_i"]))
+                if "smo_rpm" in kv:
+                    self._spn_smo_rpm.setValue(float(kv["smo_rpm"]))
+                if "smo_pll" in kv:
+                    self._spn_smo_pll.setValue(float(kv["smo_pll"]))
+                if "abz_cpr" in kv:
+                    self._spn_abz_cpr.setValue(int(kv["abz_cpr"]))
             except ValueError:
                 pass

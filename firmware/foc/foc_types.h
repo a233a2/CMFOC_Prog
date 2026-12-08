@@ -49,6 +49,13 @@
 
 #define FOC_STEP_MAX_SAMPLES    512U
 
+/* ---- Phase 4 Sensorless SMO & ABZ Encoder Defaults ---------------------- */
+#define FOC_DEF_ABZ_CPR         4000U       /* 1000-line x4 quadrature (set 10000 for 2500-line Kinco) */
+#define FOC_DEF_SMO_GAIN_V      6.0f        /* Sliding gain [V] (> peak BEMF at max speed) */
+#define FOC_DEF_SMO_ISTART_A    0.28f       /* Align + I/f ramp current [A] (24V/1A safe) */
+#define FOC_DEF_SMO_HANDOFF_RPM 280.0f      /* I/f -> SMO closed-loop handoff speed [RPM] */
+#define FOC_DEF_SMO_PLL_BW_HZ   22.0f       /* Quadrature back-EMF PLL bandwidth [Hz] */
+
 typedef enum {
     AXIS_CALIBRATE_ADC = 0U,
     AXIS_READY         = 1U,
@@ -83,7 +90,8 @@ typedef enum {
     FAULT_OVERTEMP    = 8U,
     FAULT_ENC_LOSS    = 9U,
     FAULT_ENC_CAL     = 10U,
-    FAULT_OVERSPEED   = 11U
+    FAULT_OVERSPEED   = 11U,
+    FAULT_SMO_LOCK    = 12U
 } axis_fault_t;
 
 typedef enum {
@@ -143,6 +151,13 @@ typedef struct {
     float    dt_comp_ns;        /* Effective deadtime [ns] */
     float    dt_blend_a;        /* Phase current zero-crossing blend half-width [A] */
     float    dt_rs_meas_ohm;    /* Locked-rotor measured Rs [Ohm] */
+
+    /* Phase 4: Sensorless SMO & Hardware ABZ Configuration */
+    uint32_t abz_cpr;           /* Quadrature counts/rev (4 * lines) for CMFOC 3.1 ABZ */
+    float    smo_gain_v;        /* SMO sliding gain [V] */
+    float    smo_i_start_a;     /* SMO align & I/f startup current [A] */
+    float    smo_handoff_rpm;   /* SMO I/f -> closed-loop handoff speed [RPM] */
+    float    smo_pll_bw_hz;     /* SMO quadrature PLL bandwidth [Hz] */
 } foc_config_t;
 
 /* 256-bin Bidirectional ILC Anti-Cogging Table & Calibration State */
@@ -285,6 +300,11 @@ typedef struct {
     int32_t  cog_rms_c10;
     int32_t  cog_peak_c10;
     int32_t  cog_fric_c10;
+
+    /* Phase 4 sensorless SMO live diagnostics */
+    uint32_t smo_stage;         /* smo_stage_t (0..5) */
+    int32_t  smo_emf_mv;        /* Estimated back-EMF magnitude [mV] */
+    int32_t  smo_err_mrad;      /* Shadow angle diff vs sensored enc [mrad], 0 if no enc */
 } axis_telem_t;
 
 const char *foc_state_name(uint32_t st);

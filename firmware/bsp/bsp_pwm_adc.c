@@ -316,12 +316,12 @@ static void service_adc_axis(unsigned axis_idx)
     const uint32_t adc = g_axis_adc[axis_idx];
     if ((ADC_STAT(adc) & ADC_FLAG_EOIC) == 0U) { return; }
 
-    const uint32_t t1 = TIMER_CNT(TIMER1);
+    const uint32_t t1 = bsp_timer1_ticks();
     const uint32_t timer = g_axis_timer[axis_idx];
     bsp_adc_sample_t s;
     s.timer_dir_down = ((TIMER_CTL0(timer) & TIMER_CTL0_DIR) != 0U) ? 1U : 0U;
     s.timer_cnt      = TIMER_CNT(timer);
-    s.interval_ticks = g_has_t1[axis_idx] ? (t1 - g_last_t1[axis_idx]) : 3000U;
+    s.interval_ticks = g_has_t1[axis_idx] ? (t1 - g_last_t1[axis_idx]) : BSP_ISR_INTERVAL_NOM;
     g_last_t1[axis_idx] = t1;
     g_has_t1[axis_idx]  = true;
 

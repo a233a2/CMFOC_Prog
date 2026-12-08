@@ -90,12 +90,15 @@ CMFOC3_Progrem/
 │   ├── devices/
 │   │   ├── sensor_iface.h          # Unified sensor/estimator enum & interface (AS5600/SPI/ABZ/SMO)
 │   │   ├── enc_as5600.h/.c         # Concurrent dual I2C0/I2C1 AS5600 + 9-clk bus clear + diag
-│   │   └── flash_store.h/.c        # Bank 1 (0x08200000) versioned config + cal + cogging NVM
+│   │   ├── enc_abz.h/.c            # CMFOC 3.1 dual 32-bit hardware ABZ (TIMER1/TIMER4 + Z EXTI)
+│   │   ├── enc_spi.h/.c            # Shared SPI0 14-bit magnetic encoder (MT6701/AS5048A)
+│   │   └── flash_store.h/.c        # Bank 1 (0x08200000+0x08201000) ECC NVM + CMF2->CMF3 migration
 │   ├── foc/
 │   │   ├── foc_math.h              # Fast FPU sin/cos, Clarke/Park, SVPWM, wrap/clip
 │   │   ├── foc_types.h             # States, modes, fault bitmasks, motor/loop params, telemetry
-│   │   ├── foc_observer.h/.c       # Critically-damped alpha-beta Luenberger observer (int32 turns + frac)
-│   │   ├── foc_axis.h/.c           # 20 kHz current loop + 2 kHz outer loop (Open/Torque/Speed/Pos/MIT)
+│   │   ├── foc_observer.h/.c       # Critically-damped Luenberger observer + low-lag 140Hz omega_fast
+│   │   ├── foc_smo.h/.c            # Bidirectional Sensorless SMO + quadrature PLL & auto-reversal
+│   │   ├── foc_axis.h/.c           # 20 kHz current loop + 2 kHz outer loop (Sensored + Sensorless)
 │   │   ├── foc_comp.h/.c           # 256-bin ILC anti-cogging, 10-pt OLS friction ID, 6-pt deadtime+Rs ID
 │   │   └── foc_stepcap.h/.c        # Onboard 512-sample 20 kHz current / 1 kHz speed step capture engine
 │   ├── protocol/
@@ -105,14 +108,16 @@ CMFOC3_Progrem/
 │       └── main.c                  # Deterministic scheduler (20kHz ISR, 2kHz outer, telemetry, supervisor)
 ├── host/
 │   ├── pyproject.toml              # uv / pip dependencies (PySide6, pyqtgraph, pyserial, numpy)
+│   ├── studio_entry.py             # PyInstaller standalone launcher entry point
 │   ├── run_studio.ps1              # One-click CMFOC Studio launcher
 │   └── cmfoc_studio/               # Modular PySide6 + PyQtGraph desktop application
-├── docs/                           # Protocol specifications (UART v1.0, CAN v1.0)
-├── tests/                          # Host unit tests (protocol framing, CRC16, CAN codecs)
+├── docs/                           # User Manual v1.0 + UART/CAN v1.0 protocol specifications
+├── tests/                          # Host unit tests (9 tests: framing, CRC16, CAN, step, SMO/Phase4)
 └── tools/
-    ├── build.ps1                   # CLI ARM GCC build (mirrors EIDE config)
+    ├── build.ps1                   # CLI ARM GCC build (CMFOC30/31 Release/Debug, mirrors EIDE)
     ├── export.ps1                  # Post-build HEX/BIN/size helper
     ├── flash.ps1                   # OpenOCD + DAPLink flash & probe script
+    ├── package_studio.ps1          # PyInstaller one-file Windows EXE builder (CMFOC_Studio_v1.0.0.exe)
     ├── bench_verify.py             # Automated Phase 1/2 hardware bench verification script
     └── verify_phase3.py            # Automated Phase 3 full calibration, step & CAN bench verifier
 ```
@@ -172,10 +177,10 @@ CMFOC3_Progrem/
 - [x] 10-point bidirectional OLS friction identification & smooth Coulomb/viscous feedforward + 6-point locked-rotor deadtime (+ Rs) ID & 20 kHz alpha-beta voltage compensation
 - [x] Full CANable/SLCAN live CAN tester (`0x03` structured mode/target, M1/M2 live feedback cards) & 250 Hz Colgate Virtual-Shaft bilateral MIT haptic teleop demo integrated in CMFOC Studio + bench verification on `COM13`
 
-### Phase 4 — Release Packaging, Sensorless & CMFOC 3.1 (`v1.0.0` / `v1.1.0`) *(Future)*
-- [ ] PyInstaller Windows EXE packaging + full user/protocol manuals + GitHub Release `v1.0.0`
-- [ ] Per-axis Sensorless SMO/PLL estimator selectable from CMFOC Studio
-- [ ] `CMFOC_HW_REV_31` target: dual 32-bit ABZ quadrature encoders (`TIMER1`/`TIMER4` + Z EXTI), `PA4` VBUS, `PA3/PA2` NTC, SPI0 encoders
+### Phase 4 — Sensorless SMO/PLL, CMFOC 3.1 ABZ/SPI0, Manuals & Release `v1.0.0` *(Complete)*
+- [x] Per-axis bidirectional Sensorless SMO + Normalized Quadrature PLL (`foc_smo.h/.c`) with d-axis I/f + virtual damper cage startup, automatic zero-crossing reversal, mixed sensored+sensorless concurrency, and Bank 1 `CMF2 → CMF3` seamless auto-migration
+- [x] `CMFOC_HW_REV_31` build targets (`CMFOC31_Release`/`CMFOC31_Debug` in EIDE + `build.ps1`/`flash.ps1`): dual 32-bit hardware ABZ (`TIMER1`/`TIMER4` + Z EXTI), `DWT->CYCCNT` 120 MHz timebase freeing `TIMER1`, `PA4` VBUS + `PA3/PA2` NTC, and shared `SPI0` 14-bit magnetic encoder (`enc_spi.c`)
+- [x] CMFOC Studio upgraded with Sensorless SMO / ABZ / SPI selection, SMO & ABZ tuning card, live sensor badges, 9/9 unit tests PASS, `docs/USER_MANUAL_v1.0.md`, PyInstaller standalone `CMFOC_Studio_v1.0.0.exe` (61.4 MB, smoke-tested), and GitHub Release `v1.0.0`
 
 ---
 
@@ -207,3 +212,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\host\run_studio.ps1
 | 2026-12-08 | M1 `BUS_RANGE` Fix (`ADC1` Window Alignment) | Root-caused M1-only `FAULT_BUS_RANGE` during `TORQUE` (`Duty ≥ 64%`): `ADC1` Rank 1 (`VBUS`, previously `144` cycles → `+5.57 µs` past peak) overlapped M1's MOSFET switching edge (`+4.50 µs` at 64% duty), coupling a `+9.4 V` transient (`vbus_mm = 22.32–33.36 V, trip = 33.357 V`), while M2 (`ADC0`, early `-2.5 µs` trigger) stayed `23.85–23.98 V`. Aligned `ADC1` VBUS `144→56` cyc (`+2.63 µs`), `ADC2` T1/T2 `56→15` cyc (`3.18 µs < 3.63 µs`), `ADC0` VBUS `84→56` cyc (`+2.88 µs`), added 4-sample (`200 µs`) `bus_fault_streak` deglitch and `vbus_mm` status diagnostics. Live verified: M1/M2 `TORQUE +0.10A/+0.25A`, dual `±0.25A` reversals, `VLIM=11.8V`, dual `±1200 RPM`, and `bench_verify --mode static` all PASS (`M1/M2 vbus_mm = 23.81–24.61 V`, `trip=0`, `T1/T2 = 24.4/25.4 °C`, `rxerr=0`). |
 | 2026-12-08 | `v1.0.0-rc.1` (Phase 3 Complete) | Implemented `foc_comp.c` (256-bin bidirectional ILC anti-cogging, 10-pt OLS friction ID/FF, 6-pt locked-rotor closed-loop deadtime+Rs ID & 20 kHz voltage comp), `foc_stepcap.c` (512-sample 20 kHz d/q-axis current & 1 kHz speed step capture + non-blocking UART dump pumps), Bank 1 Page 1 (`0x08201000`) LUT persistence with SRAM-cached `flash_store_info` (eliminating GD32F527 Bank 1 read arbiter stall), 16 KB stack, 80 ms `FWDGT` + `DBG_*_HOLD`. Live CMFOC 3.0 bench PASS: `DTCAL` M1 `187.0 ns / Rs=8.174 Ω`, M2 `269.1 ns / Rs=8.079 Ω`; `COGCAL` M1 ILC×2 `rms=21.47 mA (36× harmonic 22 mA)` / M2 `9.68 mA` → 60 RPM ripple crushed **M1 `40.15 → 22.07 RPM (-45.0%)`**, **M2 `12.7 → 5.69 RPM (-55.2%)`**; `FRICCAL` M1 `14.24 mA + 6.41 µA/RPM (RMS 0.34 mA)` / M2 `14.09 mA + 6.17 µA/RPM (RMS 0.09 mA)`; Bank 1 Page 0+1 survives reflash & `SAVE`/`LOAD` with 0 resets/faults; 20 kHz current step M1 `tr=1.85 ms, BW=189 Hz, OS=4.3%, ss_err=+0.2 mA` / M2 `tr=1.52 ms, BW=231 Hz, ss_err=-0.2 mA`; live CANable (`COM13`) `0x03` 90 RPM speed control & dual MIT FB PASS; peak 20 kHz ISR `11.4 µs`, `rxerr=0, txdrop=0, i2c fail=0`. Upgraded CMFOC Studio 3-subtab Calibration/Step Workbench & Bilateral CAN Teleop UI + 7/7 host unit tests PASS. |
 | 2026-12-08 | Bilateral CAN Teleop Stability Fix | Root-caused severe bilateral MIT teleop vibration via live FFT & Kd/Kp stability sweeps on `COM10`+`COM13`: (1) old default `Kd=0.0015` equaled `0.026 A/(rad/s)` (**3.25×** higher than `FOC_DEF_SPD_KP=0.0080`), exceeding local phase margin on low-inertia 2208 rotors even at `Kp=0` (explaining why lowering `Kp` alone failed); (2) `MODE_MIT` damped with 3rd-order `omega_filt` (120 Hz PLL + 200 Hz LPF → `>90°` lag at 50–56 Hz) plus `foc_fric_feedforward_a` bang-bang jumps; (3) 50 Hz direct cross-coupling with remote `v_des` excited a `48–56 Hz` anti-phase (`corr=-0.99`) resonance. Fixed in firmware (`foc_observer.c`, `foc_axis.c`: glitch-safe 1st-order 140 Hz `omega_fast` recovering `+38°` phase margin at 54 Hz + pure passive `MODE_MIT`) and host (`can_link.py`, `can_tab.py`: dedicated **250 Hz** atomic `send_std_pair` thread implementing **Colgate Passive Virtual Coupling Shaft** `theta_c` tracking `0.5*(p1+p2)` at `fc=20 Hz`, canceling anti-phase CAN delay identically, 0.25 s `Kp` soft-ramp, per-motor 20 Hz UI throttle, defaults `Kp=0.040, Kd=0.0007`). Live bench verified (`FRIC=ON`, `COG=1.0`, `250.8 Hz`, `ovf=0/drop=0/err=0`): velocity jitter crushed **`15.43 → 0.078/0.068 rad/s`** (~**200×** reduction), torque jitter **`18.39 → 0.26 mNm`**, `46°`/`86°` offset pull-in settles smoothly to **`0.02°–0.48°`**, rock-solid up to `Kp=0.060` (`kp_cmd=0.120`), 7/7 unit tests PASS. |
+| 2026-12-08 | `v1.0.0` Official Release (Phase 4 Complete) | Implemented per-axis bidirectional **Sensorless SMO + Normalized Quadrature PLL** (`foc_smo.h/.c`: 8-cycle FPU ZOH rational exponential model, 200 Hz Tustin EMF LPF + phase-lag comp, pure d-axis I/f + virtual damper cage startup, unidirectional torque clamp matching 22 Hz PLL, automatic zero-crossing reversal, `FAULT_SMO_LOCK`, `CMF2→CMF3` Bank 1 migration), **CMFOC 3.1** dual 32-bit hardware ABZ (`enc_abz.c`, `TIMER1`/`TIMER4` + Z EXTI, `DWT->CYCCNT` 120 MHz timebase freeing `TIMER1`) & shared `SPI0` 14-bit encoder (`enc_spi.c`), and `CMFOC31_Release/Debug` targets in EIDE + `build.ps1`/`flash.ps1`. Both `CMFOC30_Release` (`111.8 KB` Flash / `46.3 KB` RAM) and `CMFOC31_Release` (`114.0 KB` Flash / `46.4 KB` RAM) built with 0 warnings under `-Wall -Wextra -Werror`. Live CMFOC 3.0 10/10 full regression PASS: 500 Hz binary telem (`998/998` frames, 0 CRC/gaps), sensored dual SPEED & POS (`+180.22°/-179.98°`), 20 kHz current step (`128/128`), **Sensorless SMO** forward (`+500/+800 RPM`, `±0.4°` shadow error vs AS5600), automatic reversal (`+300→-400 RPM`, `+0.7°` err), mixed `M1-SMO + M2-AS5600`, dual concurrent SMO (`M1=+507/-504 RPM`, `+1.0°/+8.5°` err, `15.5 µs` peak ISR), CAN 250 Hz bilateral teleop (`0.12–0.17 rad/s`, `1.25°`), and Bank 1 `CMF3` SAVE/LOAD (`saves=9, cog=1, rxerr=0, txdrop=0`). Upgraded CMFOC Studio UI (9/9 unit tests PASS), wrote `docs/USER_MANUAL_v1.0.md`, packaged & smoke-tested standalone `CMFOC_Studio_v1.0.0.exe` (`61.41 MB`, exit `0`), and published GitHub Release `v1.0.0`. |

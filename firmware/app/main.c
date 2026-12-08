@@ -10,12 +10,15 @@
 #include "bsp_pwm_adc.h"
 #include "bsp_uart.h"
 #include "cmfoc_version.h"
+#include "enc_abz.h"
 #include "enc_as5600.h"
+#include "enc_spi.h"
 #include "flash_store.h"
 #include "foc_axis.h"
 #include "foc_comp.h"
 #include "foc_math.h"
 #include "foc_observer.h"
+#include "foc_smo.h"
 #include "foc_stepcap.h"
 #include "proto_can.h"
 #include "proto_uart.h"
@@ -236,7 +239,9 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
     }
 
     if ((t->samples != 0U) &&
-        ((s->interval_ticks < 2750U) || (s->interval_ticks > 3250U) || !s->timer_dir_down)) {
+        ((s->interval_ticks < (BSP_ISR_INTERVAL_NOM - BSP_ISR_INTERVAL_TOL)) ||
+         (s->interval_ticks > (BSP_ISR_INTERVAL_NOM + BSP_ISR_INTERVAL_TOL)) ||
+         !s->timer_dir_down)) {
         if (t->state != AXIS_FAULT) {
             g_board.timing_diag[0] = 10U + idx;
             g_board.timing_diag[1] = s->interval_ticks;
@@ -481,8 +486,12 @@ static void can_cb_enable(unsigned idx)
     if (idx >= 2U) { return; }
     __disable_irq();
     foc_axis_t *ax = &g_drv[idx].foc;
+    const bool is_smo = (ax->cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
+    const bool sensor_ok = is_smo
+        ? ((ax->cmd.mode == MODE_SPEED) || (ax->cmd.mode == MODE_TORQUE) || (ax->cmd.mode == MODE_OPEN))
+        : (ax->obs.valid && ax->obs.calibrated);
     if ((g_board.ax[idx].state == AXIS_READY) && g_board.fault_pin &&
-        bus_ready_ok(g_board.bus_mv) && ax->obs.valid && ax->obs.calibrated) {
+        bus_ready_ok(g_board.bus_mv) && sensor_ok) {
         if (ax->cmd.mode == MODE_MIT) {
             ax->cmd.mit_p_des = (float)(foc_observer_pos_deg_rel(&ax->obs) * (double)FOC_DEG_TO_RAD);
             ax->cmd.mit_v_des = 0.0f;
@@ -671,17 +680,19 @@ static void reply_board(void)
 static void reply_status(void)
 {
     reply_board();
-    char buf[320];
+    char buf[420];
     for (unsigned i = 0U; i < 2U; ++i) {
         axis_telem_t a;
         snapshot_axis(i, &a);
         const volatile as5600_diag_t *ed = &g_as5600_diag[i];
-        (void)snprintf(buf, sizeof(buf),
-            "M%u st=%s flt=%s mode=%s brg=%u z=%lu/%lu pk=%lumA id=%ld iq=%ld(ref=%ld) "
+        const uint8_t stype = g_drv[i].foc.cfg.sensor_type;
+        int pos = snprintf(buf, sizeof(buf),
+            "M%u st=%s flt=%s mode=%s sens=%s brg=%u z=%lu/%lu pk=%lumA id=%ld iq=%ld(ref=%ld) "
             "vd=%ld vq=%ld rpm=%ld.%ld(ref=%ld.%ld) pos=%ld.%02lddeg(ref=%ld.%02ld) "
             "enc=%lu(ok=%u,cal=%u,dir=%ld,z0=%ld,err=%ld.%02ld) "
-            "i2c(p=%u,st=0x%02X,agc=%u,mag=%u,ok=%lu,fail=%lu) cyc=%lu vbus_mm=%lu/%lu(trip=%lu)\r\n",
+            "i2c(p=%u,st=0x%02X,agc=%u,mag=%u,ok=%lu,fail=%lu) cyc=%lu vbus_mm=%lu/%lu(trip=%lu)",
             i + 1U, foc_state_name(a.state), foc_fault_name(a.fault), foc_mode_name(a.mode),
+            sensor_type_name(stype),
             (unsigned)a.bridge_on, (unsigned long)a.zero_u, (unsigned long)a.zero_v,
             (unsigned long)a.peak_ma, (long)a.id_ma, (long)a.iq_ma, (long)a.iq_ref_ma,
             (long)a.vd_mv, (long)a.vq_mv,
@@ -697,6 +708,16 @@ static void reply_status(void)
             (unsigned long)a.max_cycles,
             (unsigned long)g_board.vbus_min_mv[i], (unsigned long)g_board.vbus_max_mv[i],
             (unsigned long)g_board.trip_bus_mv[i]);
+        if ((stype == (uint8_t)SENSOR_SENSORLESS_SMO) && (pos > 0) && ((size_t)pos < sizeof(buf) - 48U)) {
+            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+                " smo(st=%s,emf=%ldmV,err=%ldmrad)",
+                foc_smo_stage_name(a.smo_stage), (long)a.smo_emf_mv, (long)a.smo_err_mrad);
+        }
+        if ((pos > 0) && ((size_t)pos < sizeof(buf) - 3U)) {
+            buf[pos++] = '\r';
+            buf[pos++] = '\n';
+            buf[pos]   = '\0';
+        }
         (void)bsp_uart_puts(buf);
     }
 }
@@ -705,12 +726,13 @@ static void reply_params(unsigned i)
 {
     const foc_config_t  *c = &g_drv[i].foc.cfg;
     const foc_command_t *m = &g_drv[i].foc.cmd;
-    char buf[320];
+    char buf[420];
     (void)snprintf(buf, sizeof(buf),
         "PARAMS M%u mode=%s sensor=%s pp=%u rs=%.3f ls_mh=%.3f flux_mwb=%.3f "
         "curmode=%s curbw=%.1f curkp=%.4f curki=%.1f spdkp=%.5f spdki=%.4f "
         "poskp=%.2f poskd=%.4f posmax=%.1f accel=%.0f pllbw=%.1f lpf=%.1f lag=%.0f "
-        "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f ff=%u openvq=%.2f openrpm=%.1f\r\n",
+        "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f ff=%u openvq=%.2f openrpm=%.1f "
+        "smo_g=%.1f smo_i=%.2f smo_rpm=%.0f smo_pll=%.0f abz_cpr=%lu\r\n",
         i + 1U, foc_mode_name((uint32_t)m->mode), sensor_type_name(c->sensor_type),
         (unsigned)c->pole_pairs, (double)c->rs_ohm, (double)(c->ls_h * 1000.0f),
         (double)(c->flux_wb * 1000.0f),
@@ -721,7 +743,10 @@ static void reply_params(unsigned i)
         (double)c->accel_rpm_s, (double)c->pll_bw_hz, (double)c->spd_lpf_hz,
         (double)c->enc_lag_us, (double)c->iq_limit_a, (double)c->vlim_v,
         (unsigned long)c->ocp_ma, (double)c->cal_current_a, (unsigned)c->ff_enable,
-        (double)m->open_vq_v, (double)m->open_rpm);
+        (double)m->open_vq_v, (double)m->open_rpm,
+        (double)c->smo_gain_v, (double)c->smo_i_start_a,
+        (double)c->smo_handoff_rpm, (double)c->smo_pll_bw_hz,
+        (unsigned long)c->abz_cpr);
     (void)bsp_uart_puts(buf);
 }
 
@@ -1160,8 +1185,17 @@ static void handle_cli(char *cmd, uint32_t now_ms)
                 (void)bsp_uart_puts(reply);
                 return;
             }
-            const ctrl_mode_t m = g_drv[i].foc.cmd.mode;
-            if ((m != MODE_OPEN) && (m != MODE_OFF) && (!g_drv[i].foc.obs.calibrated)) {
+            const ctrl_mode_t m  = g_drv[i].foc.cmd.mode;
+            const bool is_smo    = (g_drv[i].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
+            if (is_smo) {
+                if ((m == MODE_POS) || (m == MODE_MIT)) {
+                    (void)snprintf(reply, sizeof(reply),
+                        "ERR M%u SMO_NEEDS_SPEED_OR_TORQUE (not %s)\r\n",
+                        i + 1U, foc_mode_name((uint32_t)m));
+                    (void)bsp_uart_puts(reply);
+                    return;
+                }
+            } else if ((m != MODE_OPEN) && (m != MODE_OFF) && (!g_drv[i].foc.obs.calibrated)) {
                 (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_CALIBRATED (run CAL %u)\r\n",
                                i + 1U, i + 1U);
                 (void)bsp_uart_puts(reply);
@@ -1360,6 +1394,9 @@ static void handle_cli(char *cmd, uint32_t now_ms)
             }
         }
         __enable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { foc_smo_sync_model(&g_drv[i].foc.smo, &g_drv[i].foc.cfg); }
+        }
         (void)snprintf(reply, sizeof(reply), "OK MOTOR pp=%u Rs=%.3f Ls=%.3fmH Flux=%.3fmWb\r\n",
                        pp, (double)rs, (double)ls_mh, (double)fl_mwb);
         (void)bsp_uart_puts(reply);
@@ -1369,17 +1406,82 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         const uint32_t mask = parse_axis_mask(&p);
         p = skip_ws(p);
         if (mask == 0U) { (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <AS5600|SPI|ABZ|SENSORLESS>\r\n"); return; }
-        if (strcmp(p, "AS5600") == 0) {
-            for (unsigned i = 0U; i < 2U; ++i) {
-                if (mask & (1U << i)) { g_drv[i].foc.cfg.sensor_type = (uint8_t)SENSOR_AS5600_I2C; }
-            }
-            (void)bsp_uart_puts("OK SENSOR=AS5600\r\n");
-        } else if ((strcmp(p, "SPI") == 0) || (strcmp(p, "ABZ") == 0) || (strcmp(p, "SENSORLESS") == 0)) {
-            (void)snprintf(reply, sizeof(reply), "ERR SENSOR_%s_PLANNED_PHASE4\r\n", p);
-            (void)bsp_uart_puts(reply);
-        } else {
+        uint8_t ntype = 0xFFU;
+        if      (strcmp(p, "AS5600") == 0)     { ntype = (uint8_t)SENSOR_AS5600_I2C; }
+        else if (strcmp(p, "SPI") == 0)        { ntype = (uint8_t)SENSOR_SPI_MAG; }
+        else if (strcmp(p, "ABZ") == 0)        { ntype = (uint8_t)SENSOR_ABZ_ENC; }
+        else if (strcmp(p, "SENSORLESS") == 0) { ntype = (uint8_t)SENSOR_SENSORLESS_SMO; }
+        else {
             (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <AS5600|SPI|ABZ|SENSORLESS>\r\n");
+            return;
         }
+        if (!sensor_type_supported_now(ntype)) {
+            (void)snprintf(reply, sizeof(reply), "ERR SENSOR_%s_NEEDS_CMFOC31\r\n", p);
+            (void)bsp_uart_puts(reply);
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.sensor_type = ntype;
+            }
+        }
+        __enable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { foc_smo_sync_model(&g_drv[i].foc.smo, &g_drv[i].foc.cfg); }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK SENSOR=%s mask=%lu\r\n",
+                       sensor_type_name(ntype), (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "SMO ", 4U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = s + 4;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const float gain_v   = strtof(p, &ep);
+        const float istart_a = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float ho_rpm   = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float pll_hz   = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : FOC_DEF_SMO_PLL_BW_HZ;
+        if ((mask == 0U) || (gain_v < 0.8f) || (gain_v > 24.0f) ||
+            (istart_a < 0.10f) || (istart_a > BSP_HARD_CAL_A) ||
+            (ho_rpm < 60.0f) || (ho_rpm > 800.0f) ||
+            (pll_hz < 10.0f) || (pll_hz > 200.0f)) {
+            (void)bsp_uart_puts("ERR SMO <1|2|ALL> <gain_V[0.8..24]> <i_start_A[0.1..0.8]> <handoff_rpm[60..800]> [pll_hz[10..200]]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                foc_config_t *c    = &g_drv[i].foc.cfg;
+                c->smo_gain_v      = gain_v;
+                c->smo_i_start_a   = istart_a;
+                c->smo_handoff_rpm = ho_rpm;
+                c->smo_pll_bw_hz   = pll_hz;
+            }
+        }
+        __enable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { foc_smo_sync_model(&g_drv[i].foc.smo, &g_drv[i].foc.cfg); }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK SMO gain=%.1fV istart=%.2fA handoff=%.0fRPM pll=%.0fHz\r\n",
+                       (double)gain_v, (double)istart_a, (double)ho_rpm, (double)pll_hz);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "ABZ ", 4U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = s + 4;
+        const uint32_t mask = parse_axis_mask(&p);
+        const uint32_t cpr  = (uint32_t)strtoul(p, NULL, 10);
+        if ((mask == 0U) || (cpr < 64U) || (cpr > 65536U)) {
+            (void)bsp_uart_puts("ERR ABZ <1|2|ALL> <cpr[64..65536]>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].foc.cfg.abz_cpr = cpr; }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK ABZ cpr=%lu mask=%lu\r\n", (unsigned long)cpr, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
     } else if (strncmp(s, "LIMIT ", 6U) == 0) {
         const char *p = s + 6;
         const uint32_t mask = parse_axis_mask(&p);
@@ -1653,6 +1755,7 @@ static void handle_cli(char *cmd, uint32_t now_ms)
             "  MODE <m> <OFF|OPEN|TORQUE|SPEED|POS|MIT> | START <m> | STOP [m] | CLEAR [m] | ZERO [m]\r\n"
             "  OPEN <m> <vq_V> <rpm> [vd_V] | IQ <m> <A> | RPM <m> <rpm> | POS <m> <deg> | MIT <m> <p> <v> <kp> <kd> <t>\r\n"
             "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS>\r\n"
+            "  SMO <m> <gain_V> <i_start_A> <handoff_rpm> [pll_hz] | ABZ <m> <cpr>\r\n"
             "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
             "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
             "  COGCAL <1|2> | COGCLEAR [m] | COGGAIN <m> <g> | COGDUMP <1|2>\r\n"
@@ -1744,9 +1847,24 @@ int main(void)
                 last_enc_t1 = t1_now;
             }
             const uint32_t c0 = bsp_dwt_cycles();
-            uint16_t raw[2];
-            bool ok[2];
-            enc_as5600_read_both(raw, ok);
+            uint16_t raw[2] = { 0U, 0U };
+            bool     ok[2]  = { false, false };
+
+            const uint8_t s0 = g_drv[0].foc.cfg.sensor_type;
+            const uint8_t s1 = g_drv[1].foc.cfg.sensor_type;
+            const bool need_i2c = (s0 == (uint8_t)SENSOR_AS5600_I2C) || (s1 == (uint8_t)SENSOR_AS5600_I2C) ||
+                                  (s0 == (uint8_t)SENSOR_SENSORLESS_SMO) || (s1 == (uint8_t)SENSOR_SENSORLESS_SMO);
+            if (need_i2c) {
+                enc_as5600_read_both(raw, ok);
+            }
+            for (unsigned i = 0U; i < 2U; ++i) {
+                const uint8_t st = g_drv[i].foc.cfg.sensor_type;
+                if (st == (uint8_t)SENSOR_ABZ_ENC) {
+                    ok[i] = enc_abz_read_12b(i, g_drv[i].foc.cfg.abz_cpr, &raw[i]);
+                } else if (st == (uint8_t)SENSOR_SPI_MAG) {
+                    ok[i] = enc_spi_read_12b(i, &raw[i]);
+                }
+            }
 
             for (unsigned i = 0U; i < 2U; ++i) {
                 const uint32_t tick   = g_board.ax[i].samples;

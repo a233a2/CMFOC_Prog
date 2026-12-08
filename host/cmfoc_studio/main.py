@@ -15,6 +15,13 @@ def main() -> int:
     app.setApplicationName("CMFOC Studio")
     app.setStyleSheet(STYLESHEET)
     win = MainWindow()
+    if "--smoke-test" in sys.argv:
+        win.show()
+        for i in range(win._tabs.count()):
+            win._tabs.setCurrentIndex(i)
+            app.processEvents()
+        win.close()
+        return 0
     win.show()
     return app.exec()
 

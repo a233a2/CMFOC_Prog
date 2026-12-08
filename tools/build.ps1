@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('CMFOC30_Release', 'CMFOC30_Debug')]
+    [ValidateSet('CMFOC30_Release', 'CMFOC30_Debug', 'CMFOC31_Release', 'CMFOC31_Debug')]
     [string]$Target = 'CMFOC30_Release',
     [string]$GccRoot = '',
     [switch]$Clean
@@ -57,10 +57,11 @@ $incDirs = @(
 )
 
 $optFlag = if ($Target -like '*Debug*') { '-Og' } else { '-O2' }
+$hwMacro = if ($Target -like 'CMFOC31_*') { '-DCMFOC_HW_REV_31' } else { '-DCMFOC_HW_REV_30' }
 $arch    = @('-mcpu=cortex-m33', '-mthumb', '-mfpu=fpv5-sp-d16', '-mfloat-abi=hard')
 $common  = $arch + @(
     $optFlag, '-g3', '-ffunction-sections', '-fdata-sections', '-fno-math-errno',
-    '-DGD32F527', '-DHXTAL_VALUE=8000000U', '-DCMFOC3_CLOCK_120M', '-DCMFOC_HW_REV_30'
+    '-DGD32F527', '-DHXTAL_VALUE=8000000U', '-DCMFOC3_CLOCK_120M', $hwMacro
 )
 if ($Target -like '*Debug*') { $common += '-DDEBUG' }
 foreach ($inc in $incDirs) {

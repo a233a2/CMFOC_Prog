@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('CMFOC30_Release', 'CMFOC30_Debug')]
+    [ValidateSet('CMFOC30_Release', 'CMFOC30_Debug', 'CMFOC31_Release', 'CMFOC31_Debug')]
     [string]$Target = 'CMFOC30_Release',
     [switch]$ProbeOnly
 )

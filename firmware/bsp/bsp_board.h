@@ -16,7 +16,18 @@
 #define BSP_CORE_HZ             120000000U
 #define BSP_APB2_HZ             (BSP_CORE_HZ / 2U)     /* 60 MHz */
 #define BSP_APB1_HZ             (BSP_CORE_HZ / 4U)     /* 30 MHz */
-#define BSP_TIMER1_HZ           (BSP_APB1_HZ * 2U)     /* 60 MHz (RCU_TIMER_PSC_MUL2) */
+#if defined(CMFOC_HW_REV_31)
+/* CMFOC 3.1 allocates TIMER1 to M1 ABZ (PA15/PB3) and TIMER4 to M2 ABZ (PA0/PA1),
+ * so the 32-bit free-running timebase uses DWT->CYCCNT @ 120 MHz. */
+#define BSP_TIMEBASE_HZ         BSP_CORE_HZ            /* 120 MHz DWT */
+#define BSP_ISR_INTERVAL_NOM    (BSP_TIMEBASE_HZ / BSP_PWM_HZ) /* 6000 */
+#define BSP_ISR_INTERVAL_TOL    500U
+#else
+#define BSP_TIMEBASE_HZ         (BSP_APB1_HZ * 2U)     /* 60 MHz TIMER1 (CMFOC 3.0) */
+#define BSP_ISR_INTERVAL_NOM    (BSP_TIMEBASE_HZ / BSP_PWM_HZ) /* 3000 */
+#define BSP_ISR_INTERVAL_TOL    250U
+#endif
+#define BSP_TIMER1_HZ           BSP_TIMEBASE_HZ        /* Backward-compatible alias */
 
 #define BSP_PWM_HZ              20000U
 #define BSP_PWM_DT_S            (1.0f / (float)BSP_PWM_HZ)

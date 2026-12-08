@@ -1,30 +1,36 @@
 # CMFOC_Prog1.0 — CMFOC3 Official Dual-Axis FOC Firmware & Python Studio
 
-> **Unified Release:** `CMFOC_Prog1.0` (`v1.0.0`, Protocol `v1.0`)  
-> **Hardware:** `CMFOC 3.0` (`GD32F527RMT7` @ 120 MHz, Dual DRV8300 + INA181A1) · Architected for `CMFOC 3.1` (32-bit ABZ) & Sensorless Expansion
+> **Official Release:** `CMFOC_Prog1.0` (`v1.0.0`, Unified Protocol `v1.0`)  
+> **Hardware Targets:** `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, live verified) & `CMFOC 3.1` (`GD32F527RMT7`, dual 32-bit hardware ABZ + SPI0 + I2C + CAN)  
+> **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` I2C / `SPI0` 14-bit / `ABZ` 32-bit)** & **Sensorless (`SMO + PLL`)** — including simultaneous mixed-mode operation!
 
 ---
 
-## Key Features (`CMFOC_Prog1.0` — Phase 1 & Phase 2 Verified)
+## Flagship Features (`v1.0.0` Complete)
 
-- **Clean Modular Bare-Metal FOC Firmware (C11, `-Wall -Wextra -Werror`)**
-  - Strict layered design (`bsp/` → `devices/` → `foc/` → `protocol/` → `app/`), cleanly separating `CMFOC 3.0` and `CMFOC 3.1` hardware profiles.
-  - **20 kHz 180° interleaved dual-axis current loops** (M1 `TIMER0` + M2 `TIMER7`, ~1.7 µs peak ISR) with both **IMC bandwidth tuning** and **explicit Kp/Ki** tuning + decoupling/BEMF feedforward.
-  - **2 kHz dual concurrent AS5600 I2C** (`I2C0` + `I2C1` with explicit `0x0C` pointer + 9-clock bus recovery) + **critically-damped α-β Luenberger observer** with exact `int32 turns + float frac_rad` multi-turn tracking (zero long-term drift).
+- **Clean Modular Bare-Metal FOC Firmware (C11, `-Wall -Wextra -Werror`, 0 Warnings)**
+  - Layered architecture (`bsp/` → `devices/` → `foc/` → `protocol/` → `app/`) with compile-time `CMFOC_HW_REV_30` / `CMFOC_HW_REV_31` board isolation.
+  - **20 kHz 180° interleaved dual-axis current loops** (`TIMER0` M1 + `TIMER7` M2, `11.4~15.5 µs` peak ISR) with **IMC bandwidth** or **explicit Kp/Ki** tuning + decoupling/BEMF feedforward + low-side quiet-window ADC alignment.
+  - **Per-Axis Sensored & Sensorless Feedback** (configurable live from CMFOC Studio):
+    - **AS5600 I2C** (`I2C0`/`I2C1` concurrent 2 kHz + 9-clock bus recovery + critically-damped α-β Luenberger observer + low-lag 140 Hz `omega_fast` for MIT damping).
+    - **Bidirectional Sensorless SMO + Normalized Quadrature PLL** (`foc_smo.c`): exact-exponential current observer (unconditionally stable for any `Rs`/`Ls`), d-axis I/f + virtual damper cage startup, bumpless blend, automatic zero-crossing reversal, and live-verified **`0.0° ~ 3.8°`** electrical tracking error vs physical encoder!
+    - **CMFOC 3.1 Dual 32-bit Hardware ABZ (`TIMER1`/`TIMER4` + Z EXTI)** & **Shared SPI0 14-bit (`MT6701`/`AS5048A`)**.
   - **5 Control Modes per axis**: `OPEN`, `TORQUE`, `SPEED`, `POS` (cascaded PD), `MIT` impedance.
-  - **Auto Bidirectional ALIGN** + **Bank 1 Flash NVM** (`0x08200000`, 64-bit ECC doubleword + CRC32) isolated from Bank 0 firmware so reflashing preserves calibration & config.
-  - **Hardware Safety**: Latched hardware `BKIN` (`OAEN=0`), `FWDGT` watchdog, bus/temp/OCP/overspeed/encoder-loss guards, safe idle boot (never auto-spins).
-- **High-Speed 1.5 Mbps Hybrid UART Protocol (`v1.0`)**
-  - `USART2` (`PC10`/`PC11`) running at **`1,500,000 bps`** (exact divider 20 @ 30 MHz APB1, 0.00% baud error, verified lossless on CH343).
-  - Interleaved human-readable **ASCII CLI** + **`0xAA 0xBB` CRC-16/CCITT binary telemetry** streaming both axes at **100–1000 Hz**.
-- **Unified CAN Protocol (`v1.0`, Classic CAN 2.0 @ 1 Mbps)**
-  - Native 11-bit **MIT Impedance** frames (`M1=0x01`, `M2=0x02`, `Master=0x00`) + structured query/command frames (`0x100+id` → `0x200+id`) for version, status, targets, periodic upload, and single/multi-turn position feedback.
-- **CMFOC Studio Desktop GUI (`PySide6 + PyQtGraph`)**
-  - Bespoke dark precision-instrument UI ("Obsidian Lab") with distinct **M1 Cyan / M2 Amber** color coding.
-  - Custom antialiased vector rotor angle dials, **60 FPS multi-channel oscilloscope** with fixed-memory NumPy ring buffers (safe for 24h+ continuous runs) & streaming-to-disk CSV recorder.
-  - Motor & feedback source configuration (ready for Sensored / Sensorless / ABZ), live PID tuning, guided ALIGN calibration, **built-in CANable SLCAN live CAN console**, and interactive CLI terminal.
+  - **Phase 3 Advanced Compensation & Diagnostics**:
+    - 256-bin Bidirectional ILC **Anti-Cogging** (`-45% ~ -55%` low-speed ripple reduction) persisted in Bank 1 Page 1 (`0x08201000`).
+    - 10-point Bidirectional OLS **Friction ID & Smooth Feedforward**.
+    - 6-point Locked-Rotor **Deadtime + Rs ID** & 20 kHz αβ voltage compensation.
+    - Onboard 512-sample **20 kHz Current & 1 kHz Speed Step Capture** with bandwidth (`0.35/tr`) analysis.
+  - **Bank 1 Flash NVM** (`0x08200000` + `0x08201000`, 64-bit ECC + CRC32, auto-migration `CMF2 → CMF3`) isolated from Bank 0 firmware so reflashing never erases calibrations.
+- **1.5 Mbps Hybrid UART Protocol (`v1.0`)**
+  - `USART2` (`PC10`/`PC11`) at **`1,500,000 bps`** (0.00% baud error) with interleaved ASCII CLI + `0xAA 0xBB` CRC-16/CCITT binary dual-axis telemetry up to **1000 Hz** (`rxerr=0, txdrop=0`).
+- **Unified CAN 2.0 Protocol (`v1.0` @ 1 Mbps) & 250 Hz Bilateral Teleop**
+  - Native 11-bit **MIT Impedance** frames (`0x01`/`0x02` → `0x00`) + structured query/command frames (`0x100+id` → `0x200+id`).
+  - Built-in **250 Hz Colgate Passive Virtual-Coupling-Shaft** bilateral force-feedback teleop over CANable 2.0 SLCAN (`0.07 rad/s` stillness, `0.02°–0.48°` pull-in accuracy).
+- **CMFOC Studio Desktop GUI (`PySide6 + PyQtGraph` + Standalone Windows `.exe`)**
+  - "Obsidian Lab" dark precision UI with M1 Cyan / M2 Amber identity, 60 FPS oscilloscope + CSV recorder, sensored/sensorless/ABZ/SMO tuning workbench, 3-subtab calibration/FFT/step-bandwidth analyzer, live SLCAN console, and interactive CLI terminal.
 - **Turnkey EIDE 4.1 + VS Code Environment**
-  - Open `CMFOC_Prog.code-workspace` in VS Code with **EIDE** installed — build, flash via **OpenOCD + DAPLink**, and debug out of the box.
+  - Open `CMFOC_Prog.code-workspace` in VS Code with **EIDE 4.1** — includes all 4 targets (`CMFOC30_Release`, `CMFOC30_Debug`, `CMFOC31_Release`, `CMFOC31_Debug`) with OpenOCD + DAPLink flashing.
 
 ---
 
@@ -33,38 +39,40 @@
 ### 1. Build & Flash Firmware (CLI or EIDE)
 
 ```powershell
-# Build firmware (matches EIDE CMFOC30_Release target)
+# Build CMFOC 3.0 Release (or CMFOC31_Release for CMFOC 3.1 hardware)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target CMFOC30_Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target CMFOC31_Release
 
 # Flash via OpenOCD + DAPLink (CMSIS-DAP)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\flash.ps1 -Target CMFOC30_Release
 ```
 
-### 2. Launch CMFOC Studio GUI
+### 2. Launch or Package CMFOC Studio GUI
 
 ```powershell
-# First-time setup (creates host/.venv with Python 3.12 + PySide6 + pyqtgraph + pyserial + numpy)
-cd host
-uv venv --python 3.12 .venv
-uv pip install --python .venv\Scripts\python.exe PySide6 pyqtgraph pyserial numpy
-cd ..
-
-# Launch GUI
+# Run from source (Python 3.12 + PySide6 + pyqtgraph + pyserial + numpy)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\host\run_studio.ps1
+
+# Build standalone Windows executable (dist/CMFOC_Studio_v1.0.0.exe)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package_studio.ps1
 ```
 
 ### 3. Automated Tests & Bench Verification
 
 ```powershell
-# Offline protocol & CAN codec unit tests
+# Offline unit tests (protocol framing, CRC16, CAN codecs, step analyzer, Phase 4 SMO/sensor bitfields)
 .\host\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
-# Live CMFOC 3.0 hardware verification (1.5 Mbps UART + 500 Hz binary + CANable + dual-axis motion)
+# Live CMFOC 3.0 bench verification
 .\host\.venv\Scripts\python.exe .\tools\bench_verify.py --port COM10 --baud 1500000 --can-port COM13 --mode all
+.\host\.venv\Scripts\python.exe .\tools\verify_phase3.py --port COM10 --can-port COM13
 ```
 
 ---
 
-## Documentation & Handoff
+## Documentation
 
-- See [`AGENT.md`](AGENT.md) for full architecture, hardware pinout matrix (`CMFOC 3.0` vs `CMFOC 3.1`), protocol contracts, safety invariants, and phased roadmap (`Phase 1–4`).
+- **User & Quick-Start Manual (中文官方手册)**: [`docs/USER_MANUAL_v1.0.md`](docs/USER_MANUAL_v1.0.md)
+- **UART 1.5 Mbps Protocol Specification**: [`docs/PROTOCOL_UART_v1.0.md`](docs/PROTOCOL_UART_v1.0.md)
+- **CAN 2.0 Unified Protocol Specification**: [`docs/PROTOCOL_CAN_v1.0.md`](docs/PROTOCOL_CAN_v1.0.md)
+- **Developer & Agent Handoff Architecture**: [`AGENT.md`](AGENT.md)

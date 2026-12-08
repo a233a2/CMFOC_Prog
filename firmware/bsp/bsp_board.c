@@ -69,10 +69,12 @@ bool bsp_board_clock_and_timers_init(uint32_t *reset_flags_out)
     DWT->CYCCNT = 0U;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
-    /* TIMERx clock = APBx * 2 -> TIMER0/7 = 120 MHz, TIMER1 = 60 MHz */
+    /* TIMERx clock = APBx * 2 -> TIMER0/7 = 120 MHz, TIMER1/4 = 60 MHz */
     rcu_timer_clock_prescaler_config(RCU_TIMER_PSC_MUL2);
 
-    /* TIMER1: 32-bit free-running 60 MHz timebase for 2 kHz loop & ISR interval check */
+#if !defined(CMFOC_HW_REV_31)
+    /* CMFOC 3.0: TIMER1 is a 32-bit free-running 60 MHz timebase for 2 kHz loop & ISR interval check.
+     * On CMFOC 3.1, TIMER1 is reserved for M1 32-bit ABZ encoder and DWT->CYCCNT provides the timebase. */
     rcu_periph_clock_enable(RCU_TIMER1);
     timer_deinit(TIMER1);
     timer_parameter_struct tb = {
@@ -85,6 +87,7 @@ bool bsp_board_clock_and_timers_init(uint32_t *reset_flags_out)
     };
     timer_init(TIMER1, &tb);
     timer_enable(TIMER1);
+#endif
 
     return true;
 }
@@ -94,7 +97,9 @@ bool bsp_board_watchdog_init(void)
     /* Freeze FWDGT and PWM/timebase timers during SWD debug halt so OpenOCD probe never trips FWDGT/TIMING */
     dbg_periph_enable(DBG_FWDGT_HOLD);
     dbg_periph_enable(DBG_TIMER0_HOLD);
+#if !defined(CMFOC_HW_REV_31)
     dbg_periph_enable(DBG_TIMER1_HOLD);
+#endif
     dbg_periph_enable(DBG_TIMER7_HOLD);
 
     /* ~80 ms timeout on IRC32K / 4 (8 kHz -> 640 ticks = 80 ms):
@@ -152,7 +157,11 @@ uint32_t bsp_dwt_cycles(void)
 
 uint32_t bsp_timer1_ticks(void)
 {
+#if defined(CMFOC_HW_REV_31)
+    return DWT->CYCCNT;
+#else
     return TIMER_CNT(TIMER1);
+#endif
 }
 
 uint32_t bsp_cycles_to_us(uint32_t cycles)

@@ -27,7 +27,17 @@ static inline const char *sensor_type_name(uint8_t s)
 
 static inline bool sensor_type_supported_now(uint8_t s)
 {
-    return (s == (uint8_t)SENSOR_AS5600_I2C);
+    if ((s == (uint8_t)SENSOR_AS5600_I2C) ||
+        (s == (uint8_t)SENSOR_SENSORLESS_SMO) ||
+        (s == (uint8_t)SENSOR_SPI_MAG)) {
+        return true;
+    }
+#if defined(CMFOC_HW_REV_31)
+    if (s == (uint8_t)SENSOR_ABZ_ENC) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 #endif /* SENSOR_IFACE_H */

@@ -59,4 +59,8 @@ All commands end with `\r\n` or `\n` and are case-insensitive. Axis selector `<m
 | **Anti-Cogging** | `COGCAL <1\|2>` (256-bin bidirectional ILC; repeat for iterative refinement), `COGCLEAR [m]`, `COGGAIN <m> <0..1.5>`, `COGDUMP <1\|2>` |
 | **Friction/Deadtime** | `FRICCAL <1\|2>`, `FRIC <m> <ON\|OFF>`, `FRICSET <m> <ic_mA> <bv_uA_rpm> [vtrans]`, `FRICDATA <1\|2>`, `DTCAL <1\|2>`, `DT <m> <ON\|OFF>`, `DTSET <m> <ns> [blend_mA]` |
 | **Step Capture** | `STEP <1\|2> CUR <amp_A> [len]`, `STEP <1\|2> CURQ <amp_A> [len]`, `STEP <1\|2> SPD <base_rpm> <target_rpm> [len]`, `STEP DUMP` |
+| **Sensorless & ABZ** | `SENSOR <m> <AS5600\|SPI\|ABZ\|SENSORLESS>`, `SMO <m> <gain_V> <i_start_A> <handoff_rpm> [pll_hz]`, `ABZ <m> <cpr>` |
 | **CAN0** | `CAN SHOW`, `CAN MODE <ENABLE\|DISABLE>`, `CAN BAUD <125..1000>`, `CAN ID <1\|2> <rx> <master>`, `CAN UPLOAD <0\|ms>`, `CAN POS <SINGLE\|MULTI>`, `CAN PRESET <2208\|STD>`, `CAN TIMEOUT <ms>`, `CAN FEEDBACK`, `CAN LOOPBACK` |
+
+### Fault Code Table (`fault` field in binary telemetry & `STATUS`)
+`0=NONE, 1=CLOCK, 2=ADC_OFFSET, 3=ADC_TIMEOUT, 4=TIMING, 5=BUS_RANGE, 6=DRIVER_BKIN, 7=OVERCURRENT, 8=OVERTEMP, 9=ENC_LOSS, 10=ENC_CAL, 11=OVERSPEED, 12=SMO_LOCK`

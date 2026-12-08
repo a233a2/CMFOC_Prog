@@ -1,4 +1,4 @@
-version: "4.1"
+﻿version: "4.1"
 name: CMFOC_Prog
 type: ARM
 deviceName: GD32F527RM
@@ -103,6 +103,159 @@ targets:
         - HXTAL_VALUE=8000000U
         - CMFOC3_CLOCK_120M
         - CMFOC_HW_REV_30
+        - DEBUG
+      incList:
+        - firmware/app
+        - firmware/bsp
+        - firmware/devices
+        - firmware/foc
+        - firmware/protocol
+        - firmware/Drivers/CMSIS/Include
+        - firmware/Drivers/CMSIS/GD32F527/Include
+        - firmware/Drivers/GD32F527/Include
+      libList: []
+    excludeList: []
+    settings: {}
+    toolchain: GCC
+    toolchainConfigMap:
+      GCC:
+        archExtensions: ""
+        cpuType: Cortex-M33
+        floatingPointHardware: single
+        options:
+          version: 5
+          afterBuildTasks:
+            - name: Export HEX and BIN
+              command: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${ProjectRoot}/tools/export.ps1" -ElfFile "${ExecutableName}.elf"
+          asm-compiler:
+            ASM_FLAGS: ""
+          beforeBuildTasks: []
+          c/cpp-compiler:
+            CXX_FLAGS: ""
+            C_FLAGS: -Wextra -fno-math-errno
+            language-c: c11
+            language-cpp: c++11
+            one-elf-section-per-data: true
+            one-elf-section-per-function: true
+            optimization: level-debug
+            warnings: all-warnings
+          global:
+            misc-control: --specs=nosys.specs --specs=nano.specs -u _printf_float
+            output-debug-info: enable
+          linker:
+            LD_FLAGS: -nostartfiles -Wl,--print-memory-usage
+            LIB_FLAGS: -lm
+            output-format: elf
+            remove-unused-input-sections: true
+        scatterFilePath: firmware/Linker/gd32f527xM_flash.ld
+        storageLayout:
+          RAM:
+            - id: 1
+              isChecked: true
+              mem:
+                size: "0x100000"
+                startAddr: "0x20000000"
+              noInit: false
+              tag: IRAM
+          ROM:
+            - id: 1
+              isChecked: true
+              isStartup: true
+              mem:
+                size: "0x400000"
+                startAddr: "0x08000000"
+              tag: IROM
+        useCustomScatterFile: true
+    uploadConfigMap:
+      OpenOCD:
+        baseAddr: "0x08000000"
+        bin: ""
+        interface: cmsis-dap
+        target: ${workspaceFolder}/.eide/gd32f527rm
+    uploader: OpenOCD
+  CMFOC31_Release:
+    cppPreprocessAttrs:
+      defineList:
+        - GD32F527
+        - HXTAL_VALUE=8000000U
+        - CMFOC3_CLOCK_120M
+        - CMFOC_HW_REV_31
+      incList:
+        - firmware/app
+        - firmware/bsp
+        - firmware/devices
+        - firmware/foc
+        - firmware/protocol
+        - firmware/Drivers/CMSIS/Include
+        - firmware/Drivers/CMSIS/GD32F527/Include
+        - firmware/Drivers/GD32F527/Include
+      libList: []
+    excludeList: []
+    settings: {}
+    toolchain: GCC
+    toolchainConfigMap:
+      GCC:
+        archExtensions: ""
+        cpuType: Cortex-M33
+        floatingPointHardware: single
+        options:
+          version: 5
+          afterBuildTasks:
+            - name: Export HEX and BIN
+              command: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${ProjectRoot}/tools/export.ps1" -ElfFile "${ExecutableName}.elf"
+          asm-compiler:
+            ASM_FLAGS: ""
+          beforeBuildTasks: []
+          c/cpp-compiler:
+            CXX_FLAGS: ""
+            C_FLAGS: -Wextra -fno-math-errno
+            language-c: c11
+            language-cpp: c++11
+            one-elf-section-per-data: true
+            one-elf-section-per-function: true
+            optimization: level-speed
+            warnings: all-warnings
+          global:
+            misc-control: --specs=nosys.specs --specs=nano.specs -u _printf_float
+            output-debug-info: enable
+          linker:
+            LD_FLAGS: -nostartfiles -Wl,--print-memory-usage
+            LIB_FLAGS: -lm
+            output-format: elf
+            remove-unused-input-sections: true
+        scatterFilePath: firmware/Linker/gd32f527xM_flash.ld
+        storageLayout:
+          RAM:
+            - id: 1
+              isChecked: true
+              mem:
+                size: "0x100000"
+                startAddr: "0x20000000"
+              noInit: false
+              tag: IRAM
+          ROM:
+            - id: 1
+              isChecked: true
+              isStartup: true
+              mem:
+                size: "0x400000"
+                startAddr: "0x08000000"
+              tag: IROM
+        useCustomScatterFile: true
+    uploadConfigMap:
+      OpenOCD:
+        baseAddr: "0x08000000"
+        bin: ""
+        interface: cmsis-dap
+        target: ${workspaceFolder}/.eide/gd32f527rm
+    uploader: OpenOCD
+  CMFOC31_Debug:
+    cppPreprocessAttrs:
+      defineList:
+        - GD32F527
+        - HXTAL_VALUE=8000000U
+        - CMFOC3_CLOCK_120M
+        - CMFOC_HW_REV_31
         - DEBUG
       incList:
         - firmware/app

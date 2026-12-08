@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "foc_smo.h"
 #include "foc_types.h"
 
 /* Atomic snapshot passed from 2 kHz outer loop to 20 kHz current loop */
@@ -40,6 +41,9 @@ typedef struct {
     foc_cog_t       cog;
     foc_fric_cal_t  fric_cal;
     foc_dt_cal_t    dt_cal;
+
+    /* Phase 4 per-axis Sensorless SMO + PLL state */
+    foc_smo_t       smo;
 
     /* 20 kHz dq current PI */
     float           id_int;
