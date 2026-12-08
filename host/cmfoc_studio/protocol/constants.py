@@ -24,6 +24,10 @@ STATE_NAMES = {
     3: "ENC_CAL",
     4: "RUN",
     5: "FAULT",
+    6: "COG_CAL",
+    7: "FRIC_CAL",
+    8: "DT_CAL",
+    9: "STEP_CAP",
 }
 
 MODE_NAMES = {
@@ -122,6 +126,10 @@ class AxisTelemetry:
         return bool(self.flags & 0x40)
 
     @property
+    def comp_active(self) -> bool:
+        return bool(self.flags & 0x80)
+
+    @property
     def mech_deg(self) -> float:
         return (self.enc_raw * 360.0) / 4096.0
 
@@ -192,4 +200,92 @@ def unpack_telem_payload(payload: bytes, host_time: float) -> BoardTelemetry:
         t2_c=v[4] * 0.1,
         board_flags=v[5],
         axes=(axes[0], axes[1]),
+    )
+
+
+@dataclass(frozen=True)
+class StepMetrics:
+    """Closed-loop step response performance metrics."""
+
+    y0: float
+    y_final: float
+    target: float
+    tr_ms: float
+    bw_hz: float
+    overshoot_pct: float
+    ts_ms: float
+    ss_err: float
+    t10_ms: float
+    t90_ms: float
+    y10: float
+    y90: float
+
+
+def analyze_step_response(
+    ref: list[float],
+    meas: list[float],
+    rate_hz: float,
+    pre_samples: int,
+) -> StepMetrics:
+    """Compute 10%-90% rise time, BW ~= 0.35/tr, overshoot, and +/-5% settling time."""
+    n = min(len(ref), len(meas))
+    if n < pre_samples + 10 or rate_hz <= 0.0:
+        return StepMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    dt_ms = 1000.0 / rate_hz
+    pre_n = max(1, min(pre_samples, n - 1))
+    y0 = sum(meas[:pre_n]) / pre_n
+    tail_n = max(5, (n - pre_n) // 5)
+    y_final = sum(meas[n - tail_n : n]) / tail_n
+    target = ref[n - 1]
+    dy = y_final - y0
+    sgn = 1.0 if dy >= 0.0 else -1.0
+    amp = abs(dy)
+    if amp < 1e-6:
+        return StepMetrics(y0, y_final, target, 0.0, 0.0, 0.0, 0.0, y_final - target, 0.0, 0.0, y0, y_final)
+
+    y10 = y0 + 0.10 * dy
+    y90 = y0 + 0.90 * dy
+
+    def find_cross_ms(level: float) -> float:
+        for i in range(pre_n, n):
+            cur = (meas[i] - level) * sgn
+            if cur >= 0.0:
+                if i > pre_n:
+                    prev = (meas[i - 1] - level) * sgn
+                    denom = cur - prev
+                    frac = (-prev / denom) if abs(denom) > 1e-9 else 0.0
+                    return (i - 1 - pre_n + frac) * dt_ms
+                return 0.0
+        return 0.0
+
+    t10 = find_cross_ms(y10)
+    t90 = find_cross_ms(y90)
+    tr_ms = max(0.0, t90 - t10)
+    bw_hz = (350.0 / tr_ms) if tr_ms > 1e-4 else 0.0
+
+    post = meas[pre_n:n]
+    peak = max(post) if sgn > 0.0 else min(post)
+    overshoot = max(0.0, ((peak - y_final) * sgn) / amp * 100.0)
+
+    band = 0.05 * amp
+    last_out = pre_n
+    for i in range(pre_n, n):
+        if abs(meas[i] - y_final) > band:
+            last_out = i
+    ts_ms = max(0.0, (last_out - pre_n) * dt_ms)
+
+    return StepMetrics(
+        y0=y0,
+        y_final=y_final,
+        target=target,
+        tr_ms=tr_ms,
+        bw_hz=bw_hz,
+        overshoot_pct=overshoot,
+        ts_ms=ts_ms,
+        ss_err=y_final - target,
+        t10_ms=t10,
+        t90_ms=t90,
+        y10=y10,
+        y90=y90,
     )

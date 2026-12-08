@@ -1,13 +1,16 @@
 #include "flash_store.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "bsp_board.h"
 #include "cmfoc_version.h"
+#include "foc_comp.h"
 
-#define FLASH_STORE_MAGIC   0x434D4631U /* "CMF1" */
-#define FMC_ERR_FLAGS       (FMC_STAT_END | FMC_STAT_OPERR | FMC_STAT_WPERR | \
-                             FMC_STAT_PGAERR | FMC_STAT_PGMERR | FMC_STAT_PGSERR | FMC_STAT_RDCERR)
+#define FLASH_STORE_MAGIC     0x434D4632U /* "CMF2" (Phase 3 cfg + friction + deadtime) */
+#define FLASH_COG_MAGIC       0x434D4331U /* "CMC1" (Bank 1 Page 1: 2x 256-bin LUTs) */
+#define FMC_ERR_FLAGS         (FMC_STAT_END | FMC_STAT_OPERR | FMC_STAT_WPERR | \
+                               FMC_STAT_PGAERR | FMC_STAT_PGMERR | FMC_STAT_PGSERR | FMC_STAT_RDCERR)
 
 typedef struct {
     foc_config_t cfg;
@@ -30,16 +33,45 @@ typedef struct {
     can_proto_cfg_t  can;
 } flash_blob_t;
 
+typedef struct {
+    uint8_t valid;
+    uint8_t ilc_passes;
+    uint8_t reserved[2];
+    float   rms_ma;
+    float   peak_ma;
+    float   fric_ma;
+    float   lut[FOC_COG_BINS];
+} flash_cog_axis_t;
+
+typedef struct {
+    uint32_t         magic;
+    uint16_t         proto_ver;
+    uint16_t         hw_rev;
+    uint32_t         size;
+    uint32_t         crc32;
+    flash_cog_axis_t ax[2];
+} flash_cog_blob_t;
+
 /* Ensure 8-byte alignment for GD32F527 64-bit doubleword ECC programming */
 typedef union {
     flash_blob_t blob;
     uint64_t     words[(sizeof(flash_blob_t) + 7U) / 8U];
 } flash_aligned_t;
 
-_Static_assert(sizeof(flash_aligned_t) <= 4096U, "flash_aligned_t must fit in 4 KB page");
+typedef union {
+    flash_cog_blob_t blob;
+    uint64_t         words[(sizeof(flash_cog_blob_t) + 7U) / 8U];
+} flash_cog_aligned_t;
 
-static flash_aligned_t g_stage;
-static uint32_t g_save_count = 0U;
+_Static_assert(sizeof(flash_aligned_t)     <= 4096U, "flash_aligned_t must fit in 4 KB Page 0");
+_Static_assert(sizeof(flash_cog_aligned_t) <= 4096U, "flash_cog_aligned_t must fit in 4 KB Page 1");
+
+static flash_aligned_t     g_stage;
+static flash_cog_aligned_t g_cog_stage;
+static uint32_t            g_save_count = 0U;
+static flash_store_info_t  g_cached_info = { 0 };
+
+static void refresh_cached_info(void);
 
 static uint32_t calc_crc32(const uint8_t *data, uint32_t len)
 {
@@ -81,6 +113,54 @@ static void lock_fmc(void)
     FMC_CTL |= FMC_CTL_LK;
 }
 
+static uint32_t erase_page(uint32_t page_addr)
+{
+    bsp_board_watchdog_feed();
+    unlock_fmc();
+    FMC_STAT = FMC_ERR_FLAGS;
+    uint32_t err = wait_fmc_ready();
+    if (err == 0U) {
+        bsp_board_watchdog_feed();
+        FMC_PEKEY = UNLOCK_PE_KEY;
+        FMC_PECFG = FMC_PECFG_PE_EN | page_addr;
+        FMC_CTL  |= FMC_CTL_SER;
+        FMC_CTL  |= FMC_CTL_START;
+        err = wait_fmc_ready();
+        FMC_PECFG &= ~FMC_PECFG_PE_EN;
+        FMC_CTL   &= ~FMC_CTL_SER;
+    }
+    lock_fmc();
+    bsp_board_watchdog_feed();
+    return err;
+}
+
+static uint32_t program_page(uint32_t page_addr, const void *src, uint32_t byte_len)
+{
+    uint32_t err = erase_page(page_addr);
+    if (err != 0U) { return err; }
+
+    unlock_fmc();
+    FMC_STAT = FMC_ERR_FLAGS;
+    const uint32_t *words  = (const uint32_t *)src;
+    const uint32_t n_words = byte_len / 4U;
+
+    for (uint32_t i = 0U; i < n_words; i += 2U) {
+        FMC_CTL |= (FMC_CTL_DWPGE | FMC_CTL_PG);
+        REG32(page_addr + i * 4U)        = words[i];
+        REG32(page_addr + (i + 1U) * 4U) = words[i + 1U];
+        __DSB();
+        err = wait_fmc_ready();
+        FMC_CTL &= ~(FMC_CTL_PG | FMC_CTL_DWPGE);
+        if (err != 0U) { break; }
+    }
+    lock_fmc();
+
+    if ((err == 0U) && (memcmp((const void *)(uintptr_t)page_addr, src, byte_len) != 0)) {
+        err = 0xFEU;
+    }
+    return err;
+}
+
 static bool validate_flash_blob(const flash_blob_t *fb)
 {
     if ((fb->magic != FLASH_STORE_MAGIC) ||
@@ -94,6 +174,19 @@ static bool validate_flash_blob(const flash_blob_t *fb)
     return (expected == fb->crc32);
 }
 
+static bool validate_cog_blob(const flash_cog_blob_t *cb)
+{
+    if ((cb->magic != FLASH_COG_MAGIC) ||
+        (cb->proto_ver != CMFOC_PROTO_VER_U16) ||
+        (cb->size != sizeof(flash_cog_blob_t))) {
+        return false;
+    }
+    const uint32_t payload_offset = (uint32_t)((uintptr_t)&cb->ax[0] - (uintptr_t)cb);
+    const uint32_t payload_len    = (uint32_t)sizeof(flash_cog_blob_t) - payload_offset;
+    const uint32_t expected       = calc_crc32((const uint8_t *)&cb->ax[0], payload_len);
+    return (expected == cb->crc32);
+}
+
 static void apply_axis_record(const flash_axis_rec_t *r, foc_axis_t *ax, volatile axis_telem_t *t)
 {
     if ((r->cfg.pole_pairs >= 1U) && (r->cfg.pole_pairs <= 64U) &&
@@ -101,6 +194,15 @@ static void apply_axis_record(const flash_axis_rec_t *r, foc_axis_t *ax, volatil
         ax->cfg = r->cfg;
         if (!sensor_type_supported_now(ax->cfg.sensor_type)) {
             ax->cfg.sensor_type = (uint8_t)SENSOR_AS5600_I2C;
+        }
+        if (!isfinite(ax->cfg.cog_gain) || (ax->cfg.cog_gain < 0.0f) || (ax->cfg.cog_gain > 1.5f)) {
+            ax->cfg.cog_gain = FOC_DEF_COG_GAIN;
+        }
+        if (!isfinite(ax->cfg.fric_vtrans_rpm) || (ax->cfg.fric_vtrans_rpm < 1.0f)) {
+            ax->cfg.fric_vtrans_rpm = FOC_DEF_FRIC_VTRANS_RPM;
+        }
+        if (!isfinite(ax->cfg.dt_blend_a) || (ax->cfg.dt_blend_a < 0.005f)) {
+            ax->cfg.dt_blend_a = FOC_DEF_DT_BLEND_A;
         }
     }
     if (r->enc_calibrated && ((r->enc_dir == 1) || (r->enc_dir == -1))) {
@@ -118,12 +220,30 @@ static void apply_axis_record(const flash_axis_rec_t *r, foc_axis_t *ax, volatil
     }
 }
 
+static void apply_cog_record(const flash_cog_axis_t *c, foc_axis_t *ax, volatile axis_telem_t *t)
+{
+    if (!c->valid) { return; }
+    for (unsigned i = 0U; i < FOC_COG_BINS; ++i) {
+        if (!isfinite(c->lut[i]) || (fabsf(c->lut[i]) > 0.5f)) {
+            return;
+        }
+    }
+    memcpy(ax->cog.lut, c->lut, sizeof(ax->cog.lut));
+    ax->cog.valid      = 1U;
+    ax->cog.ilc_passes = c->ilc_passes;
+    ax->cog.rms_ma     = c->rms_ma;
+    ax->cog.peak_ma    = c->peak_ma;
+    ax->cog.fric_ma    = c->fric_ma;
+    foc_cog_sync_telem(ax, t);
+}
+
 bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
                       foc_axis_t *ax1, volatile axis_telem_t *t1,
                       can_proto_cfg_t *can_cfg)
 {
+    refresh_cached_info();
     const flash_blob_t *fb = (const flash_blob_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
-    if (!validate_flash_blob(fb)) {
+    if (!g_cached_info.valid) {
         return false;
     }
     g_save_count = fb->save_count;
@@ -132,24 +252,23 @@ bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
     if (can_cfg != NULL) {
         *can_cfg = fb->can;
     }
+
+    /* Optional Bank 1 Page 1 Anti-Cogging LUTs */
+    if (g_cached_info.cog_valid) {
+        const flash_cog_blob_t *cb = (const flash_cog_blob_t *)(uintptr_t)FLASH_STORE_COG_ADDR;
+        apply_cog_record(&cb->ax[0], ax0, t0);
+        apply_cog_record(&cb->ax[1], ax1, t1);
+    }
     return true;
 }
 
 bool flash_store_erase(uint32_t *err_out)
 {
-    unlock_fmc();
-    FMC_STAT = FMC_ERR_FLAGS;
-    uint32_t err = wait_fmc_ready();
+    uint32_t err = erase_page(FLASH_STORE_CFG_ADDR);
     if (err == 0U) {
-        FMC_PEKEY = UNLOCK_PE_KEY;
-        FMC_PECFG = FMC_PECFG_PE_EN | FLASH_STORE_CFG_ADDR;
-        FMC_CTL  |= FMC_CTL_SER;
-        FMC_CTL  |= FMC_CTL_START;
-        err = wait_fmc_ready();
-        FMC_PECFG &= ~FMC_PECFG_PE_EN;
-        FMC_CTL   &= ~FMC_CTL_SER;
+        err = erase_page(FLASH_STORE_COG_ADDR);
     }
-    lock_fmc();
+    refresh_cached_info();
     if (err_out != NULL) { *err_out = err; }
     return (err == 0U);
 }
@@ -162,6 +281,18 @@ static void capture_axis(const foc_axis_t *ax, flash_axis_rec_t *r)
     r->enc_dir        = ax->obs.dir;
     r->elec_zero      = ax->obs.elec_zero;
     r->cal_err_deg    = ax->obs.cal_err_deg;
+}
+
+static void capture_cog(const foc_axis_t *ax, flash_cog_axis_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    if (!ax->cog.valid) { return; }
+    c->valid      = 1U;
+    c->ilc_passes = ax->cog.ilc_passes;
+    c->rms_ma     = ax->cog.rms_ma;
+    c->peak_ma    = ax->cog.peak_ma;
+    c->fric_ma    = ax->cog.fric_ma;
+    memcpy(c->lut, ax->cog.lut, sizeof(c->lut));
 }
 
 bool flash_store_save(const foc_axis_t *ax0, const foc_axis_t *ax1,
@@ -182,44 +313,45 @@ bool flash_store_save(const foc_axis_t *ax0, const foc_axis_t *ax1,
     const uint32_t payload_len    = (uint32_t)sizeof(flash_blob_t) - payload_offset;
     g_stage.blob.crc32 = calc_crc32((const uint8_t *)&g_stage.blob.ax[0], payload_len);
 
-    uint32_t err = 0U;
-    if (!flash_store_erase(&err)) {
-        if (err_out != NULL) { *err_out = err; }
-        return false;
-    }
-
-    unlock_fmc();
-    FMC_STAT = FMC_ERR_FLAGS;
-    const uint32_t *words  = (const uint32_t *)&g_stage;
-    const uint32_t n_words = sizeof(flash_aligned_t) / 4U;
-
-    for (uint32_t i = 0U; i < n_words; i += 2U) {
-        FMC_CTL |= (FMC_CTL_DWPGE | FMC_CTL_PG);
-        REG32(FLASH_STORE_CFG_ADDR + i * 4U)        = words[i];
-        REG32(FLASH_STORE_CFG_ADDR + (i + 1U) * 4U) = words[i + 1U];
-        __DSB();
-        err = wait_fmc_ready();
-        FMC_CTL &= ~(FMC_CTL_PG | FMC_CTL_DWPGE);
-        if (err != 0U) { break; }
-    }
-    lock_fmc();
-
+    uint32_t err = program_page(FLASH_STORE_CFG_ADDR, &g_stage, sizeof(g_stage));
     if (err == 0U) {
-        if (memcmp((const void *)(uintptr_t)FLASH_STORE_CFG_ADDR, &g_stage, sizeof(flash_aligned_t)) != 0) {
-            err = 0xFEU;
+        if (ax0->cog.valid || ax1->cog.valid) {
+            memset(&g_cog_stage, 0, sizeof(g_cog_stage));
+            g_cog_stage.blob.magic     = FLASH_COG_MAGIC;
+            g_cog_stage.blob.proto_ver = CMFOC_PROTO_VER_U16;
+            g_cog_stage.blob.hw_rev    = (uint16_t)CMFOC_HW_REV_CODE;
+            g_cog_stage.blob.size      = sizeof(flash_cog_blob_t);
+            capture_cog(ax0, &g_cog_stage.blob.ax[0]);
+            capture_cog(ax1, &g_cog_stage.blob.ax[1]);
+            const uint32_t cog_off = (uint32_t)((uintptr_t)&g_cog_stage.blob.ax[0] - (uintptr_t)&g_cog_stage.blob);
+            const uint32_t cog_len = (uint32_t)sizeof(flash_cog_blob_t) - cog_off;
+            g_cog_stage.blob.crc32 = calc_crc32((const uint8_t *)&g_cog_stage.blob.ax[0], cog_len);
+            err = program_page(FLASH_STORE_COG_ADDR, &g_cog_stage, sizeof(g_cog_stage));
+        } else {
+            /* Keep Page 1 clean if user cleared both LUTs and saved */
+            err = erase_page(FLASH_STORE_COG_ADDR);
         }
     }
+
+    refresh_cached_info();
     if (err_out != NULL) { *err_out = err; }
     return (err == 0U);
+}
+
+static void refresh_cached_info(void)
+{
+    const flash_blob_t     *fb = (const flash_blob_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
+    const flash_cog_blob_t *cb = (const flash_cog_blob_t *)(uintptr_t)FLASH_STORE_COG_ADDR;
+    g_cached_info.valid      = validate_flash_blob(fb);
+    g_cached_info.cog_valid  = validate_cog_blob(cb);
+    g_cached_info.magic      = fb->magic;
+    g_cached_info.proto_ver  = fb->proto_ver;
+    g_cached_info.hw_rev     = fb->hw_rev;
+    g_cached_info.save_count = g_cached_info.valid ? fb->save_count : 0U;
 }
 
 void flash_store_get_info(flash_store_info_t *out)
 {
     if (out == NULL) { return; }
-    const flash_blob_t *fb = (const flash_blob_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
-    out->valid      = validate_flash_blob(fb);
-    out->magic      = fb->magic;
-    out->proto_ver  = fb->proto_ver;
-    out->hw_rev     = fb->hw_rev;
-    out->save_count = out->valid ? fb->save_count : 0U;
+    *out = g_cached_info;
 }

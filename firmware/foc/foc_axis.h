@@ -19,11 +19,27 @@ typedef struct {
     float    elec_zero;
 } foc_fast_link_t;
 
+/* Async completion codes returned by foc_axis_step_2k / foc_axis_step_20k */
+#define FOC_EVT_NONE        0U
+#define FOC_EVT_ALIGN_DONE  1U
+#define FOC_EVT_COG_DONE    2U
+#define FOC_EVT_FRIC_DONE   3U
+#define FOC_EVT_FRIC_FAIL   4U
+#define FOC_EVT_DT_DONE     5U
+#define FOC_EVT_DT_FAIL     6U
+#define FOC_EVT_STEP_DONE   7U
+
 typedef struct {
+    uint8_t         axis_idx;
     foc_config_t    cfg;
     foc_command_t   cmd;
     foc_observer_t  obs;
     foc_fast_link_t fast;
+
+    /* Phase 3 compensation & identification states */
+    foc_cog_t       cog;
+    foc_fric_cal_t  fric_cal;
+    foc_dt_cal_t    dt_cal;
 
     /* 20 kHz dq current PI */
     float           id_int;
@@ -54,20 +70,21 @@ void         foc_config_set_defaults(foc_config_t *cfg);
 float        foc_config_kt(const foc_config_t *cfg);
 void         foc_config_sync_imc_gains(foc_config_t *cfg);
 
-void         foc_axis_init(foc_axis_t *ax);
+void         foc_axis_init(foc_axis_t *ax, uint8_t axis_idx);
 void         foc_axis_reset_controllers(foc_axis_t *ax);
 void         foc_axis_start_align(foc_axis_t *ax);
 void         foc_axis_publish_fast_link(foc_axis_t *ax);
 
-/* 2 kHz outer loop: observer + speed/pos/torque/MIT outer control */
+/* 2 kHz outer loop: observer + speed/pos/torque/MIT/COG_CAL/FRIC_CAL/STEP_CAP */
 axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
                               volatile axis_telem_t *t,
                               uint16_t raw_12b,
                               bool read_ok,
                               uint32_t isr_tick,
-                              bool bridge_active);
+                              bool bridge_active,
+                              uint8_t *done_evt);
 
-/* 20 kHz inner loop (ADC ISR): angle extrapolation + dq current PI + SVPWM */
+/* 20 kHz inner loop (ADC ISR): angle extrapolation + dq current PI + comp + SVPWM */
 axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
                                volatile axis_telem_t *t,
                                float iu,
@@ -75,6 +92,6 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
                                float vbus,
                                uint32_t isr_tick,
                                foc_duty_t *duty,
-                               bool *cal_done);
+                               uint8_t *done_evt);
 
 #endif /* FOC_AXIS_H */

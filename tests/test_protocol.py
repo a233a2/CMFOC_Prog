@@ -11,13 +11,20 @@ HOST_DIR = Path(__file__).resolve().parents[1] / "host"
 if str(HOST_DIR) not in sys.path:
     sys.path.insert(0, str(HOST_DIR))
 
-from cmfoc_studio.protocol.can_link import MIT_PRESETS, pack_mit_cmd, unpack_mit_fb
+from cmfoc_studio.protocol.can_link import (
+    MIT_PRESETS,
+    pack_can_target_cmd,
+    pack_mit_cmd,
+    unpack_mit_fb,
+)
 from cmfoc_studio.protocol.constants import (
     PROTO_VER_BYTE,
+    STATE_NAMES,
     SYNC_0,
     SYNC_1,
     TELEM_STRUCT,
     TYPE_TELEM_DUAL,
+    analyze_step_response,
     crc16_ccitt,
     unpack_telem_payload,
 )
@@ -81,6 +88,38 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(fb["t_mos_c"], 25)
         self.assertEqual(fb["mode"], 3)
         self.assertEqual(fb["state"], 4)
+
+    def test_can_target_pack_layout(self) -> None:
+        raw = pack_can_target_cmd(3, 120.5)
+        self.assertEqual(len(raw), 8)
+        self.assertEqual(raw[0], 0x03)
+        self.assertEqual(raw[1], 3)
+        self.assertAlmostEqual(struct.unpack("<f", raw[2:6])[0], 120.5, places=4)
+
+    def test_step_response_bandwidth_analyzer(self) -> None:
+        import math
+        rate = 20000.0
+        pre = 32
+        n = 400
+        bw_true = 250.0
+        wc = 2.0 * math.pi * bw_true
+        ref = [0.0 if i < pre else 0.25 for i in range(n)]
+        meas = [
+            0.0 if i < pre else 0.25 * (1.0 - math.exp(-wc * (i - pre) / rate))
+            for i in range(n)
+        ]
+        m = analyze_step_response(ref, meas, rate, pre)
+        # Theoretical 10-90% rise time of 1st-order system is ln(9)/wc = 2.1972/(2*pi*250) = 1.3988 ms -> 0.35/tr = 250.2 Hz
+        self.assertAlmostEqual(m.tr_ms, 1.40, delta=0.06)
+        self.assertAlmostEqual(m.bw_hz, 250.0, delta=12.0)
+        self.assertLess(m.overshoot_pct, 0.5)
+        self.assertAlmostEqual(m.ss_err, 0.0, delta=1e-3)
+
+    def test_phase3_states_present(self) -> None:
+        self.assertEqual(STATE_NAMES[6], "COG_CAL")
+        self.assertEqual(STATE_NAMES[7], "FRIC_CAL")
+        self.assertEqual(STATE_NAMES[8], "DT_CAL")
+        self.assertEqual(STATE_NAMES[9], "STEP_CAP")
 
 
 if __name__ == "__main__":

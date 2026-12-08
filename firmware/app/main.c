@@ -13,8 +13,10 @@
 #include "enc_as5600.h"
 #include "flash_store.h"
 #include "foc_axis.h"
+#include "foc_comp.h"
 #include "foc_math.h"
 #include "foc_observer.h"
+#include "foc_stepcap.h"
 #include "proto_can.h"
 #include "proto_uart.h"
 
@@ -28,6 +30,10 @@
 #define PENDING_START       2U
 #define PENDING_STOP        3U
 #define PENDING_CLEAR       4U
+#define PENDING_COGCAL      5U
+#define PENDING_FRICCAL     6U
+#define PENDING_DTCAL       7U
+#define PENDING_STEPCAP     8U
 
 typedef struct {
     uint32_t     magic;
@@ -63,7 +69,7 @@ typedef struct {
     uint32_t          overtemp_ms;
     uint8_t           bus_fault_streak;
     volatile uint32_t pending;
-    volatile uint8_t  cal_done_flag;
+    volatile uint8_t  done_evt_flag;
 } drive_axis_t;
 
 static drive_axis_t g_drv[2] = {
@@ -79,6 +85,13 @@ static bool         g_flash_loaded   = false;
 static bool         g_keep_armed     = false;
 static uint32_t     g_last_keep_ms   = 0U;
 static uint32_t     g_keep_timeout_ms = 2000U;
+
+/* Non-blocking UART dump pumps (zero tx_drops, zero 2 kHz jitter) */
+static bool         g_cog_dump_active  = false;
+static uint8_t      g_cog_dump_axis    = 0U;
+static uint16_t     g_cog_dump_row     = 0U;
+static bool         g_step_dump_active = false;
+static uint16_t     g_step_dump_idx    = 0U;
 
 /* ========================= Safety & Fault Helpers ========================= */
 
@@ -197,6 +210,12 @@ static void begin_bootstrap(drive_axis_t *d, uint32_t target_state)
     d->next_state      = target_state;
     if (target_state == AXIS_ENC_CAL) {
         foc_axis_start_align(&d->foc);
+    } else if (target_state == AXIS_COG_CAL) {
+        foc_cog_start(&d->foc);
+    } else if (target_state == AXIS_FRIC_CAL) {
+        foc_fric_start(&d->foc);
+    } else if (target_state == AXIS_DT_CAL) {
+        foc_dt_start(&d->foc);
     } else {
         foc_axis_reset_controllers(&d->foc);
     }
@@ -262,6 +281,18 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
         } else if (act == PENDING_ALIGN) {
             d->pending = PENDING_NONE;
             begin_bootstrap(d, AXIS_ENC_CAL);
+        } else if (act == PENDING_COGCAL) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_COG_CAL);
+        } else if (act == PENDING_FRICCAL) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_FRIC_CAL);
+        } else if (act == PENDING_DTCAL) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_DT_CAL);
+        } else if (act == PENDING_STEPCAP) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_STEP_CAP);
         } else if (act == PENDING_START) {
             d->pending = PENDING_NONE;
             begin_bootstrap(d, AXIS_RUN);
@@ -274,6 +305,9 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
     /* Active states: immediate STOP check first */
     if (act == PENDING_STOP) {
         d->pending = PENDING_NONE;
+        if (t->state == AXIS_STEP_CAP && g_stepcap.axis_idx == idx) {
+            g_stepcap.active = 0U;
+        }
         axis_bridge_off(d);
         t->state          = AXIS_READY;
         t->id_ma          = 0;
@@ -327,17 +361,20 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
     }
 
     foc_duty_t duty;
-    bool cal_done = false;
+    uint8_t done_evt = FOC_EVT_NONE;
     const axis_fault_t f = foc_axis_step_20k(
-        &d->foc, t, iu, iv, (float)bus_mv * 0.001f, t->samples, &duty, &cal_done);
+        &d->foc, t, iu, iv, (float)bus_mv * 0.001f, t->samples, &duty, &done_evt);
     if (f != FAULT_NONE) {
+        if ((t->state == AXIS_STEP_CAP) && (g_stepcap.axis_idx == idx)) {
+            g_stepcap.active = 0U;
+        }
         trip_axis(d, f);
         goto done_isr;
     }
-    if (cal_done) {
+    if (done_evt != FOC_EVT_NONE) {
         axis_bridge_off(d);
         t->state         = AXIS_READY;
-        d->cal_done_flag = 1U;
+        d->done_evt_flag = done_evt;
         goto done_isr;
     }
 
@@ -410,13 +447,16 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
         dst->state = (uint8_t)a.state;
         dst->fault = (uint8_t)a.fault;
         dst->mode  = (uint8_t)a.mode;
+        const bool comp_on = (g_drv[i].foc.cog.valid && (cfg->cog_gain > 0.001f)) ||
+                             (cfg->fric_en != 0U) || (cfg->dt_en != 0U);
         dst->flags = (uint8_t)(
             (a.bridge_on ? 0x01U : 0x00U) |
             (a.enc_valid ? 0x02U : 0x00U) |
             (a.enc_cal   ? 0x04U : 0x00U) |
             ((cfg->cur_loop_mode == (uint8_t)CUR_LOOP_EXPLICIT) ? 0x08U : 0x00U) |
             ((cfg->sensor_type & 0x03U) << 4U) |
-            (cfg->ff_enable ? 0x40U : 0x00U));
+            (cfg->ff_enable ? 0x40U : 0x00U) |
+            (comp_on ? 0x80U : 0x00U));
         dst->enc_raw      = (uint16_t)(a.enc_raw & 0x0FFFU);
         dst->duty_pm      = (uint16_t)((a.duty_spread_pm > 1000U) ? 1000U : a.duty_spread_pm);
         dst->id_ma        = clip_i16(a.id_ma);
@@ -582,8 +622,16 @@ static uint32_t parse_axis_mask(const char **pp)
 
 static bool any_bridge_active(void)
 {
-    return (g_board.ax[0].bridge_on != 0U) || (g_board.ax[1].bridge_on != 0U) ||
-           (g_board.ax[0].state == AXIS_ENC_CAL) || (g_board.ax[1].state == AXIS_ENC_CAL);
+    for (unsigned i = 0U; i < 2U; ++i) {
+        const uint32_t st = g_board.ax[i].state;
+        if ((g_board.ax[i].bridge_on != 0U) ||
+            (st == AXIS_BOOTSTRAP) || (st == AXIS_ENC_CAL) ||
+            (st == AXIS_COG_CAL)   || (st == AXIS_FRIC_CAL) ||
+            (st == AXIS_DT_CAL)    || (st == AXIS_STEP_CAP)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void reply_version(void)
@@ -602,10 +650,10 @@ static void reply_board(void)
     flash_store_info_t fi;
     bsp_uart_get_stats(&us);
     flash_store_get_info(&fi);
-    char buf[256];
+    char buf[320];
     (void)snprintf(buf, sizeof(buf),
         "BOARD release=%s hw=%s vbus=%lu.%03luV flt_ok=%u T1=%ld.%01ldC T2=%ld.%01ldC "
-        "hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA enc_us=%lu flash=%u(saves=%lu) "
+        "hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA enc_us=%lu flash=%u(saves=%lu,cog=%u) "
         "uart_baud=%lu rxerr=%lu txdrop=%lu uptime_ms=%lu\r\n",
         CMFOC_RELEASE_TAG, CMFOC_HW_REV_STR,
         (unsigned long)(g_board.bus_mv / 1000U), (unsigned long)(g_board.bus_mv % 1000U),
@@ -614,7 +662,7 @@ static void reply_board(void)
         (long)(bsp_temp_get_c10(1U) / 10), (long)labs((long)(bsp_temp_get_c10(1U) % 10)),
         (double)BSP_HARD_IQ_LIM_A, (double)BSP_HARD_VLIM_V, (unsigned)BSP_HARD_OCP_MA,
         (unsigned long)g_board.enc_loop_us_max,
-        fi.valid ? 1U : 0U, (unsigned long)fi.save_count,
+        fi.valid ? 1U : 0U, (unsigned long)fi.save_count, fi.cog_valid ? 1U : 0U,
         (unsigned long)us.baud, (unsigned long)us.rx_errors, (unsigned long)us.tx_drops,
         (unsigned long)bsp_millis());
     (void)bsp_uart_puts(buf);
@@ -704,6 +752,113 @@ static void reply_can_show(void)
         (double)cfg.range.p_max, (double)cfg.range.v_max,
         (double)cfg.range.kp_max, (double)cfg.range.kd_max, (double)cfg.range.t_max);
     (void)bsp_uart_puts(buf);
+}
+
+static void reply_comp(unsigned i)
+{
+    const foc_config_t *c  = &g_drv[i].foc.cfg;
+    const foc_cog_t    *cg = &g_drv[i].foc.cog;
+    char buf[320];
+    (void)snprintf(buf, sizeof(buf),
+        "COMP M%u cog_valid=%u cog_pass=%u cog_gain=%.2f cog_rms=%.2f cog_pk=%.2f cog_fric=%.2f "
+        "fric_en=%u ic_ma=%.2f bv_ua=%.2f vtrans=%.1f fric_rms=%.2f fric_bias=%.2f "
+        "dt_en=%u dt_ns=%.1f dt_blend=%.1f dt_rs=%.3f\r\n",
+        i + 1U,
+        (unsigned)cg->valid, (unsigned)cg->ilc_passes, (double)c->cog_gain,
+        (double)cg->rms_ma, (double)cg->peak_ma, (double)cg->fric_ma,
+        (unsigned)c->fric_en, (double)(c->fric_ic_a * 1000.0f),
+        (double)(c->fric_bv_a_per_rpm * 1.0e6f), (double)c->fric_vtrans_rpm,
+        (double)(c->fric_rms_a * 1000.0f), (double)(c->fric_bias_a * 1000.0f),
+        (unsigned)c->dt_en, (double)c->dt_comp_ns,
+        (double)(c->dt_blend_a * 1000.0f), (double)c->dt_rs_meas_ohm);
+    (void)bsp_uart_puts(buf);
+}
+
+static bool check_axis_ready_cal(unsigned i, char *reply, size_t rsz)
+{
+    if (g_board.ax[i].state != AXIS_READY) {
+        (void)snprintf(reply, rsz, "ERR M%u NOT_READY(%s)\r\n", i + 1U, foc_state_name(g_board.ax[i].state));
+        (void)bsp_uart_puts(reply);
+        return false;
+    }
+    if (!g_drv[i].foc.obs.valid || !g_drv[i].foc.obs.calibrated) {
+        (void)snprintf(reply, rsz, "ERR M%u NOT_CALIBRATED (run CAL %u)\r\n", i + 1U, i + 1U);
+        (void)bsp_uart_puts(reply);
+        return false;
+    }
+    return true;
+}
+
+static void handle_step_cli(const char *arg)
+{
+    char reply[160];
+    const char *p = skip_ws(arg);
+    if (strcmp(p, "DUMP") == 0) {
+        if (!g_stepcap.valid || (g_stepcap.total_samples == 0U)) {
+            (void)bsp_uart_puts("ERR STEP_EMPTY\r\n");
+            return;
+        }
+        (void)snprintf(reply, sizeof(reply),
+            "STEPINFO M%u kind=%s rate=%lu pre=%u n=%u base=%.3f step=%.3f\r\n",
+            (unsigned)g_stepcap.axis_idx + 1U, foc_stepcap_kind_name(g_stepcap.kind),
+            (unsigned long)g_stepcap.rate_hz, (unsigned)g_stepcap.pre_samples,
+            (unsigned)g_stepcap.total_samples, (double)g_stepcap.base_val, (double)g_stepcap.step_val);
+        (void)bsp_uart_puts(reply);
+        g_step_dump_idx    = 0U;
+        g_step_dump_active = true;
+        return;
+    }
+
+    const uint32_t mask = parse_axis_mask(&p);
+    if ((mask != 1U) && (mask != 2U)) {
+        (void)bsp_uart_puts("ERR STEP <1|2> <CUR|CURQ|SPD> ... | STEP DUMP\r\n");
+        return;
+    }
+    const unsigned ax = (mask == 1U) ? 0U : 1U;
+    if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
+    if (g_stepcap.active) { (void)bsp_uart_puts("ERR STEP_BUSY\r\n"); return; }
+
+    p = skip_ws(p);
+    if ((strncmp(p, "CUR ", 4U) == 0) || (strncmp(p, "CURQ ", 5U) == 0)) {
+        const bool is_q = (p[3] == 'Q');
+        const char *ap = skip_ws(p + (is_q ? 5U : 4U));
+        char *ep = NULL;
+        const float amp = strtof(ap, &ep);
+        const uint32_t n = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? (uint32_t)strtoul(ep, NULL, 10) : 400U;
+        const float lim = fminf(g_drv[ax].foc.cfg.iq_limit_a, 0.45f);
+        if ((fabsf(amp) < 0.03f) || (fabsf(amp) > lim)) {
+            (void)snprintf(reply, sizeof(reply), "ERR STEP CUR amp in [0.03..%.2fA]\r\n", (double)lim);
+            (void)bsp_uart_puts(reply);
+            return;
+        }
+        if (!foc_stepcap_arm((uint8_t)ax, is_q ? STEP_KIND_CUR_Q : STEP_KIND_CUR_D, 0.0f, amp, (uint16_t)n)) {
+            (void)bsp_uart_puts("ERR STEP_ARM_FAIL\r\n");
+            return;
+        }
+        g_drv[ax].pending = PENDING_STEPCAP;
+        (void)snprintf(reply, sizeof(reply), "OK STEP M%u %s amp=%.3fA n=%u\r\n",
+                       ax + 1U, is_q ? "CURQ" : "CUR_D", (double)amp, (unsigned)g_stepcap.total_samples);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(p, "SPD ", 4U) == 0) {
+        char *ep = NULL;
+        const float base = strtof(p + 4, &ep);
+        const float targ = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const uint32_t n = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? (uint32_t)strtoul(ep, NULL, 10) : 500U;
+        if ((fabsf(base) > 800.0f) || (fabsf(targ) > 800.0f) || (fabsf(targ - base) < 10.0f)) {
+            (void)bsp_uart_puts("ERR STEP <m> SPD <base_rpm> <target_rpm> [n=500]\r\n");
+            return;
+        }
+        if (!foc_stepcap_arm((uint8_t)ax, STEP_KIND_SPD, base, targ, (uint16_t)n)) {
+            (void)bsp_uart_puts("ERR STEP_ARM_FAIL\r\n");
+            return;
+        }
+        g_drv[ax].pending = PENDING_STEPCAP;
+        (void)snprintf(reply, sizeof(reply), "OK STEP M%u SPD %.1f->%.1fRPM n=%u\r\n",
+                       ax + 1U, (double)base, (double)targ, (unsigned)g_stepcap.total_samples);
+        (void)bsp_uart_puts(reply);
+    } else {
+        (void)bsp_uart_puts("ERR STEP <1|2> <CUR amp [n]|CURQ amp [n]|SPD base targ [n]> | STEP DUMP\r\n");
+    }
 }
 
 static void handle_can_cli(const char *arg)
@@ -1289,7 +1444,14 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_LOAD\r\n"); return; }
         can_proto_cfg_t ccfg;
         proto_can_get_cfg(&ccfg);
-        if (flash_store_load(&g_drv[0].foc, &g_board.ax[0], &g_drv[1].foc, &g_board.ax[1], &ccfg)) {
+        /* Suspend 20 kHz ADC ISR during Bank 1 Flash read so FMC read wait-states never stall FOC */
+        bsp_pwm_adc_suspend_for_nvm();
+        const bool ok = flash_store_load(&g_drv[0].foc, &g_board.ax[0], &g_drv[1].foc, &g_board.ax[1], &ccfg);
+        bsp_pwm_adc_resume_after_nvm();
+        bsp_delay_ms(2U);
+        g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
+        g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
+        if (ok) {
             g_flash_loaded = true;
             (void)bsp_uart_puts("OK LOADED FLASH\r\n");
         } else {
@@ -1313,16 +1475,190 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         }
     } else if ((strcmp(s, "CAN") == 0) || (strncmp(s, "CAN ", 4U) == 0)) {
         handle_can_cli((s[3] == '\0') ? "" : (s + 4));
+    } else if (strncmp(s, "COMP", 4U) == 0) {
+        const char *p = s + 4;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        if (mask & 1U) { reply_comp(0U); }
+        if (mask & 2U) { reply_comp(1U); }
+    } else if (strncmp(s, "COGCAL ", 7U) == 0) {
+        const char *p = s + 7;
+        const uint32_t mask = parse_axis_mask(&p);
+        if ((mask != 1U) && (mask != 2U)) {
+            (void)bsp_uart_puts("ERR COGCAL <1|2> (single axis at a time)\r\n");
+            return;
+        }
+        const unsigned ax = (mask == 1U) ? 0U : 1U;
+        if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
+        foc_cog_prepare(&g_drv[ax].foc);
+        g_drv[ax].pending = PENDING_COGCAL;
+        (void)snprintf(reply, sizeof(reply), "OK COGCAL M%u STARTED (pass=%u)\r\n",
+                       ax + 1U, (unsigned)g_drv[ax].foc.cog.ilc_passes + 1U);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "COGCLEAR", 8U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = s + 8;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { foc_cog_clear(&g_drv[i].foc, &g_board.ax[i]); }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK COGCLEAR mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "COGGAIN ", 8U) == 0) {
+        const char *p = s + 8;
+        const uint32_t mask = parse_axis_mask(&p);
+        const float g = strtof(p, NULL);
+        if ((mask == 0U) || (g < 0.0f) || (g > 1.5f)) {
+            (void)bsp_uart_puts("ERR COGGAIN <1|2|ALL> <0.0..1.5>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].foc.cfg.cog_gain = g; }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK COGGAIN=%.2f mask=%lu\r\n", (double)g, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "COGDUMP ", 8U) == 0) {
+        const char *p = s + 8;
+        const uint32_t mask = parse_axis_mask(&p);
+        if ((mask != 1U) && (mask != 2U)) { (void)bsp_uart_puts("ERR COGDUMP <1|2>\r\n"); return; }
+        const unsigned ax = (mask == 1U) ? 0U : 1U;
+        if (!g_drv[ax].foc.cog.valid) { (void)bsp_uart_puts("ERR COG_EMPTY\r\n"); return; }
+        g_cog_dump_axis   = (uint8_t)ax;
+        g_cog_dump_row    = 0U;
+        g_cog_dump_active = true;
+    } else if (strncmp(s, "FRICCAL ", 8U) == 0) {
+        const char *p = s + 8;
+        const uint32_t mask = parse_axis_mask(&p);
+        if ((mask != 1U) && (mask != 2U)) {
+            (void)bsp_uart_puts("ERR FRICCAL <1|2> (single axis at a time)\r\n");
+            return;
+        }
+        const unsigned ax = (mask == 1U) ? 0U : 1U;
+        if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
+        g_drv[ax].pending = PENDING_FRICCAL;
+        (void)snprintf(reply, sizeof(reply), "OK FRICCAL M%u STARTED (10 pts)\r\n", ax + 1U);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "FRIC ", 5U) == 0) {
+        const char *p = s + 5;
+        const uint32_t mask = parse_axis_mask(&p);
+        p = skip_ws(p);
+        if ((mask == 0U) || ((strcmp(p, "ON") != 0) && (strcmp(p, "OFF") != 0))) {
+            (void)bsp_uart_puts("ERR FRIC <1|2|ALL> <ON|OFF>\r\n");
+            return;
+        }
+        const uint8_t en = (strcmp(p, "ON") == 0) ? 1U : 0U;
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].foc.cfg.fric_en = en; }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK FRIC=%s mask=%lu\r\n", en ? "ON" : "OFF", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "FRICSET ", 8U) == 0) {
+        const char *p = s + 8;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const float ic_ma = strtof(p, &ep);
+        const float bv_ua = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float vt    = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : FOC_DEF_FRIC_VTRANS_RPM;
+        if ((mask == 0U) || (ic_ma < 0.0f) || (ic_ma > 250.0f) || (bv_ua < 0.0f) || (bv_ua > 5000.0f) ||
+            (vt < 1.0f) || (vt > 50.0f)) {
+            (void)bsp_uart_puts("ERR FRICSET <1|2|ALL> <ic_mA> <bv_uA_per_rpm> [vtrans_rpm]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.fric_ic_a         = ic_ma * 1.0e-3f;
+                g_drv[i].foc.cfg.fric_bv_a_per_rpm = bv_ua * 1.0e-6f;
+                g_drv[i].foc.cfg.fric_vtrans_rpm   = vt;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK FRICSET ic=%.2fmA bv=%.2fuA/rpm vt=%.1f\r\n",
+                       (double)ic_ma, (double)bv_ua, (double)vt);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "FRICDATA ", 9U) == 0) {
+        const char *p = s + 9;
+        const uint32_t mask = parse_axis_mask(&p);
+        if ((mask != 1U) && (mask != 2U)) { (void)bsp_uart_puts("ERR FRICDATA <1|2>\r\n"); return; }
+        const unsigned ax = (mask == 1U) ? 0U : 1U;
+        const foc_fric_cal_t *fc = &g_drv[ax].foc.fric_cal;
+        for (unsigned k = 0U; k < FOC_FRIC_PTS; ++k) {
+            (void)snprintf(reply, sizeof(reply),
+                "FRICPT M%u i=%u sp=%.1f piq=%.2f niq=%.2f prpm=%.1f nrpm=%.1f\r\n",
+                ax + 1U, k, (double)foc_fric_speed_pt(k),
+                (double)(fc->pos_iq[k] * 1000.0f), (double)(fc->neg_iq[k] * 1000.0f),
+                (double)fc->pos_rpm[k], (double)fc->neg_rpm[k]);
+            (void)bsp_uart_puts(reply);
+        }
+    } else if (strncmp(s, "DTCAL ", 6U) == 0) {
+        const char *p = s + 6;
+        const uint32_t mask = parse_axis_mask(&p);
+        if ((mask != 1U) && (mask != 2U)) {
+            (void)bsp_uart_puts("ERR DTCAL <1|2> (single axis at a time)\r\n");
+            return;
+        }
+        const unsigned ax = (mask == 1U) ? 0U : 1U;
+        if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
+        g_drv[ax].pending = PENDING_DTCAL;
+        (void)snprintf(reply, sizeof(reply), "OK DTCAL M%u STARTED (locked-rotor 6 pts)\r\n", ax + 1U);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "DT ", 3U) == 0) {
+        const char *p = s + 3;
+        const uint32_t mask = parse_axis_mask(&p);
+        p = skip_ws(p);
+        if ((mask == 0U) || ((strcmp(p, "ON") != 0) && (strcmp(p, "OFF") != 0))) {
+            (void)bsp_uart_puts("ERR DT <1|2|ALL> <ON|OFF>\r\n");
+            return;
+        }
+        const uint8_t en = (strcmp(p, "ON") == 0) ? 1U : 0U;
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].foc.cfg.dt_en = en; }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK DT=%s mask=%lu\r\n", en ? "ON" : "OFF", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "DTSET ", 6U) == 0) {
+        const char *p = s + 6;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const float ns    = strtof(p, &ep);
+        const float bl_ma = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : (FOC_DEF_DT_BLEND_A * 1000.0f);
+        if ((mask == 0U) || (ns < 0.0f) || (ns > FOC_DT_MAX_NS) || (bl_ma < 5.0f) || (bl_ma > 300.0f)) {
+            (void)bsp_uart_puts("ERR DTSET <1|2|ALL> <ns[0..1500]> [blend_mA[5..300]]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.dt_comp_ns = ns;
+                g_drv[i].foc.cfg.dt_blend_a = bl_ma * 1.0e-3f;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK DTSET ns=%.1f blend=%.1fmA\r\n", (double)ns, (double)bl_ma);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "STEP ", 5U) == 0) {
+        handle_step_cli(s + 5);
     } else if (strcmp(s, "HELP") == 0) {
         (void)bsp_uart_puts(
             "CMFOC_Prog1.0 Commands (v1.0, 1500000 baud):\r\n"
-            "  PING | VERSION | BOARD | STATUS | PARAMS [1|2|ALL] | ENCDIAG | HELP\r\n"
+            "  PING | VERSION | BOARD | STATUS | PARAMS [m] | COMP [m] | ENCDIAG | HELP\r\n"
             "  TELEM <OFF|BIN|CSV> [hz] | KEEP [ms|OFF]\r\n"
             "  MODE <m> <OFF|OPEN|TORQUE|SPEED|POS|MIT> | START <m> | STOP [m] | CLEAR [m] | ZERO [m]\r\n"
             "  OPEN <m> <vq_V> <rpm> [vd_V] | IQ <m> <A> | RPM <m> <rpm> | POS <m> <deg> | MIT <m> <p> <v> <kp> <kd> <t>\r\n"
             "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS>\r\n"
             "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
             "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
+            "  COGCAL <1|2> | COGCLEAR [m] | COGGAIN <m> <g> | COGDUMP <1|2>\r\n"
+            "  FRICCAL <1|2> | FRIC <m> <ON|OFF> | FRICSET <m> <ic_mA> <bv_uA> [vt] | FRICDATA <1|2>\r\n"
+            "  DTCAL <1|2> | DT <m> <ON|OFF> | DTSET <m> <ns> [blend_mA]\r\n"
+            "  STEP <1|2> <CUR|CURQ> <A> [n] | STEP <1|2> SPD <base> <targ> [n] | STEP DUMP\r\n"
             "  CAN <SHOW|MODE|BAUD|ID|UPLOAD|POS|PRESET|TIMEOUT|FEEDBACK|LOOPBACK>\r\n");
     } else {
         (void)bsp_uart_puts("ERR UNKNOWN (try HELP)\r\n");
@@ -1335,8 +1671,9 @@ int main(void)
 {
     bsp_board_early_init();
 
-    foc_axis_init(&g_drv[0].foc);
-    foc_axis_init(&g_drv[1].foc);
+    foc_axis_init(&g_drv[0].foc, 0U);
+    foc_axis_init(&g_drv[1].foc, 1U);
+    foc_stepcap_reset();
 
     can_proto_cfg_t can_cfg;
     proto_can_set_defaults(&can_cfg);
@@ -1414,11 +1751,21 @@ int main(void)
             for (unsigned i = 0U; i < 2U; ++i) {
                 const uint32_t tick   = g_board.ax[i].samples;
                 const bool     active = (g_board.ax[i].bridge_on != 0U);
+                uint8_t done_evt      = FOC_EVT_NONE;
                 const axis_fault_t f  = foc_axis_step_2k(
-                    &g_drv[i].foc, &g_board.ax[i], raw[i], ok[i], tick, active);
+                    &g_drv[i].foc, &g_board.ax[i], raw[i], ok[i], tick, active, &done_evt);
                 if (f != FAULT_NONE) {
                     __disable_irq();
+                    if ((g_board.ax[i].state == AXIS_STEP_CAP) && (g_stepcap.axis_idx == i)) {
+                        g_stepcap.active = 0U;
+                    }
                     trip_axis(&g_drv[i], f);
+                    __enable_irq();
+                } else if (done_evt != FOC_EVT_NONE) {
+                    __disable_irq();
+                    axis_bridge_off(&g_drv[i]);
+                    g_board.ax[i].state    = AXIS_READY;
+                    g_drv[i].done_evt_flag = done_evt;
                     __enable_irq();
                 }
             }
@@ -1433,17 +1780,95 @@ int main(void)
             handle_cli(cmd_buf, now_ms);
         }
 
-        /* 3. Notify async encoder ALIGN completion */
+        /* 3. Notify async calibration / identification / step-capture completions */
         for (unsigned i = 0U; i < 2U; ++i) {
-            if (g_drv[i].cal_done_flag != 0U) {
-                g_drv[i].cal_done_flag = 0U;
-                char msg[128];
-                const volatile axis_telem_t *t = &g_board.ax[i];
+            const uint8_t evt = g_drv[i].done_evt_flag;
+            if (evt == FOC_EVT_NONE) { continue; }
+            g_drv[i].done_evt_flag = FOC_EVT_NONE;
+            char msg[192];
+            const volatile axis_telem_t *t = &g_board.ax[i];
+            const foc_config_t *cfg        = &g_drv[i].foc.cfg;
+            if (evt == FOC_EVT_ALIGN_DONE) {
                 (void)snprintf(msg, sizeof(msg),
                     "EVENT CAL_DONE M%u dir=%ld zero=%.4f err=%ld.%02lddeg\r\n",
                     i + 1U, (long)t->enc_dir, (double)g_drv[i].foc.obs.elec_zero,
                     (long)(t->cal_err_cdeg / 100), (long)labs((long)(t->cal_err_cdeg % 100)));
-                (void)bsp_uart_puts(msg);
+            } else if (evt == FOC_EVT_COG_DONE) {
+                const foc_cog_t *cg = &g_drv[i].foc.cog;
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT COG_DONE M%u pass=%u rms=%.2fmA peak=%.2fmA fric=%.2fmA\r\n",
+                    i + 1U, (unsigned)cg->ilc_passes,
+                    (double)cg->rms_ma, (double)cg->peak_ma, (double)cg->fric_ma);
+            } else if (evt == FOC_EVT_FRIC_DONE) {
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT FRIC_DONE M%u ic=%.2fmA bv=%.2fuA/rpm rms=%.2fmA bias=%.2fmA\r\n",
+                    i + 1U, (double)(cfg->fric_ic_a * 1000.0f),
+                    (double)(cfg->fric_bv_a_per_rpm * 1.0e6f),
+                    (double)(cfg->fric_rms_a * 1000.0f), (double)(cfg->fric_bias_a * 1000.0f));
+            } else if (evt == FOC_EVT_FRIC_FAIL) {
+                (void)snprintf(msg, sizeof(msg), "EVENT FRIC_FAIL M%u code=%u\r\n",
+                    i + 1U, (unsigned)g_drv[i].foc.fric_cal.err_code);
+            } else if (evt == FOC_EVT_DT_DONE) {
+                const float vdt_mv = ((float)g_board.bus_mv * 0.001f) * (float)BSP_PWM_HZ * (cfg->dt_comp_ns * 1.0e-6f);
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT DT_DONE M%u ns=%.1f vdt=%.1fmV rs=%.3f\r\n",
+                    i + 1U, (double)cfg->dt_comp_ns, (double)vdt_mv, (double)cfg->dt_rs_meas_ohm);
+            } else if (evt == FOC_EVT_DT_FAIL) {
+                (void)snprintf(msg, sizeof(msg), "EVENT DT_FAIL M%u code=%u\r\n",
+                    i + 1U, (unsigned)g_drv[i].foc.dt_cal.err_code);
+            } else if (evt == FOC_EVT_STEP_DONE) {
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT STEP_DONE M%u kind=%s rate=%lu pre=%u n=%u\r\n",
+                    i + 1U, foc_stepcap_kind_name(g_stepcap.kind),
+                    (unsigned long)g_stepcap.rate_hz,
+                    (unsigned)g_stepcap.pre_samples, (unsigned)g_stepcap.total_samples);
+            } else {
+                msg[0] = '\0';
+            }
+            if (msg[0] != '\0') { (void)bsp_uart_puts(msg); }
+        }
+
+        /* 3b. Non-blocking UART dump pumps for COGDUMP & STEP DUMP (zero tx_drop) */
+        if (g_cog_dump_active) {
+            unsigned budget = 4U;
+            while (g_cog_dump_active && (budget-- > 0U) && (bsp_uart_tx_free() >= 1024U)) {
+                const foc_cog_t *cg = &g_drv[g_cog_dump_axis].foc.cog;
+                if (g_cog_dump_row < (FOC_COG_BINS / 16U)) {
+                    char line[160];
+                    const unsigned base = (unsigned)g_cog_dump_row * 16U;
+                    int pos = snprintf(line, sizeof(line), "COGLUT M%u %u", (unsigned)g_cog_dump_axis + 1U, base);
+                    for (unsigned k = 0U; k < 16U; ++k) {
+                        const int32_t v10 = foc_round_i32(cg->lut[base + k] * 10000.0f); /* 0.1 mA */
+                        pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%c%ld", (k == 0U) ? ' ' : ',', (long)v10);
+                    }
+                    (void)snprintf(line + pos, sizeof(line) - (size_t)pos, "\r\n");
+                    (void)bsp_uart_puts(line);
+                    ++g_cog_dump_row;
+                } else {
+                    char done_l[128];
+                    (void)snprintf(done_l, sizeof(done_l),
+                        "COGDONE M%u pass=%u rms=%.2f peak=%.2f fric=%.2f\r\n",
+                        (unsigned)g_cog_dump_axis + 1U, (unsigned)cg->ilc_passes,
+                        (double)cg->rms_ma, (double)cg->peak_ma, (double)cg->fric_ma);
+                    (void)bsp_uart_puts(done_l);
+                    g_cog_dump_active = false;
+                }
+            }
+        }
+        if (g_step_dump_active) {
+            unsigned budget = 8U;
+            while (g_step_dump_active && (budget-- > 0U) && (bsp_uart_tx_free() >= 1024U)) {
+                if (g_step_dump_idx < g_stepcap.total_samples) {
+                    const step_sample_t *sp = &g_stepcap.buf[g_step_dump_idx];
+                    char line[64];
+                    (void)snprintf(line, sizeof(line), "STEPDATA %u,%d,%d,%d,%d\r\n",
+                        (unsigned)g_step_dump_idx, (int)sp->ref, (int)sp->meas, (int)sp->aux1, (int)sp->aux2);
+                    (void)bsp_uart_puts(line);
+                    ++g_step_dump_idx;
+                } else {
+                    (void)bsp_uart_puts("STEPDONE\r\n");
+                    g_step_dump_active = false;
+                }
             }
         }
 

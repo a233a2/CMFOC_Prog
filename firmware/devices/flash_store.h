@@ -7,13 +7,16 @@
 #include "foc_axis.h"
 #include "proto_can.h"
 
-/* GD32F527 Bank 1 Page 0 (0x08200000, 4 KB page):
- * Completely separate from Bank 0 firmware, so reflashing preserves config & cal.
+/* GD32F527 Bank 1 (completely isolated from Bank 0 firmware):
+ *   Page 0 (0x08200000, 4 KB): Axis config, ALIGN calibration, friction/deadtime, CAN cfg
+ *   Page 1 (0x08201000, 4 KB): 2x 256-bin Anti-Cogging ILC LUTs
  * Uses 64-bit ECC-safe doubleword programming + CRC32 verification. */
 #define FLASH_STORE_CFG_ADDR    0x08200000U
+#define FLASH_STORE_COG_ADDR    0x08201000U
 
 typedef struct {
     bool     valid;
+    bool     cog_valid;
     uint32_t magic;
     uint16_t proto_ver;
     uint16_t hw_rev;

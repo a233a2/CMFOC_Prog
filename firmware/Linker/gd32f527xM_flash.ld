@@ -37,8 +37,8 @@ ENTRY(Reset_Handler)
 
 SECTIONS
 {
-  __stack_size = DEFINED(__stack_size) ? __stack_size : 2K;
-  __heap_size = DEFINED(__heap_size) ? __heap_size : 1K;
+  __stack_size = DEFINED(__stack_size) ? __stack_size : 16K;
+  __heap_size = DEFINED(__heap_size) ? __heap_size : 2K;
 
   /* ISR vectors */
   .vectors :

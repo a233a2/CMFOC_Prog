@@ -34,13 +34,32 @@
 #define FOC_ENC_GLITCH_RAD      0.35f
 #define FOC_ENC_TIMEOUT_MS      25U
 
+/* ---- Phase 3 Compensation & Step-Capture Constants ---------------------- */
+#define FOC_COG_BINS            256U
+#define FOC_COG_MAX_AMP_A       0.25f
+#define FOC_DEF_COG_GAIN        1.0f
+
+#define FOC_FRIC_PTS            5U
+#define FOC_DEF_FRIC_VTRANS_RPM 8.0f
+#define FOC_FRIC_MAX_IC_A       0.25f
+
+#define FOC_DT_PTS              6U
+#define FOC_DEF_DT_BLEND_A      0.040f
+#define FOC_DT_MAX_NS           1500.0f
+
+#define FOC_STEP_MAX_SAMPLES    512U
+
 typedef enum {
     AXIS_CALIBRATE_ADC = 0U,
     AXIS_READY         = 1U,
     AXIS_BOOTSTRAP     = 2U,
     AXIS_ENC_CAL       = 3U,
     AXIS_RUN           = 4U,
-    AXIS_FAULT         = 5U
+    AXIS_FAULT         = 5U,
+    AXIS_COG_CAL       = 6U,
+    AXIS_FRIC_CAL      = 7U,
+    AXIS_DT_CAL        = 8U,
+    AXIS_STEP_CAP      = 9U
 } axis_state_t;
 
 typedef enum {
@@ -110,7 +129,79 @@ typedef struct {
     float    iq_limit_a;
     float    vlim_v;
     uint32_t ocp_ma;
+
+    /* Phase 3: Anti-cogging, Friction & Deadtime Compensation */
+    float    cog_gain;          /* [0.0 .. 1.5], 0 = bypass without erasing LUT */
+    uint8_t  fric_en;           /* Friction feedforward enable (0/1) */
+    uint8_t  dt_en;             /* Deadtime voltage compensation enable (0/1) */
+    uint8_t  reserved_comp[2];
+    float    fric_ic_a;         /* Coulomb friction current [A] */
+    float    fric_bv_a_per_rpm; /* Viscous friction slope [A/RPM] */
+    float    fric_vtrans_rpm;   /* Smooth zero-crossing half-width [RPM] */
+    float    fric_rms_a;        /* Last friction fit RMS [A] */
+    float    fric_bias_a;       /* Last friction max direction bias [A] */
+    float    dt_comp_ns;        /* Effective deadtime [ns] */
+    float    dt_blend_a;        /* Phase current zero-crossing blend half-width [A] */
+    float    dt_rs_meas_ohm;    /* Locked-rotor measured Rs [Ohm] */
 } foc_config_t;
+
+/* 256-bin Bidirectional ILC Anti-Cogging Table & Calibration State */
+typedef struct {
+    uint8_t  valid;
+    uint8_t  stage;
+    uint8_t  ilc_passes;
+    uint8_t  reserved;
+    float    rms_ma;
+    float    peak_ma;
+    float    fric_ma;
+    double   ref_pos_rad;
+    double   stage_start_rad;
+    float    pos_int;
+    float    lut[FOC_COG_BINS];
+    float    fwd_sum[FOC_COG_BINS];
+    float    rev_sum[FOC_COG_BINS];
+    uint16_t fwd_cnt[FOC_COG_BINS];
+    uint16_t rev_cnt[FOC_COG_BINS];
+} foc_cog_t;
+
+/* 10-Point Bidirectional Friction Identification State (2 kHz domain) */
+typedef struct {
+    uint8_t  active_pt;         /* 0 .. 2*FOC_FRIC_PTS - 1 */
+    uint8_t  phase;             /* 0=ramp, 1=settle, 2=collect */
+    uint8_t  ok;
+    uint8_t  err_code;
+    uint32_t phase_ticks;
+    uint32_t settle_good;
+    uint32_t collect_need;
+    uint32_t collect_cnt;
+    float    ramped_rpm;
+    float    target_rpm;
+    float    filt_rpm;
+    double   iq_sum;
+    double   spd_sum;
+    float    pos_iq[FOC_FRIC_PTS];
+    float    neg_iq[FOC_FRIC_PTS];
+    float    pos_rpm[FOC_FRIC_PTS];
+    float    neg_rpm[FOC_FRIC_PTS];
+} foc_fric_cal_t;
+
+/* 6-Point Closed-Loop Locked-Rotor Deadtime + Rs Identification State (20 kHz domain) */
+typedef struct {
+    uint8_t  pt_idx;            /* 0 .. FOC_DT_PTS - 1 */
+    uint8_t  ok;
+    uint8_t  err_code;
+    uint8_t  reserved;
+    uint32_t ticks;
+    float    id_sum;
+    float    vd_sum;
+    float    bd_sum;
+    float    vbus_sum;
+    uint32_t cnt;
+    float    meas_id[FOC_DT_PTS];
+    float    meas_vd[FOC_DT_PTS];
+    float    meas_bd[FOC_DT_PTS];
+    float    vbus_avg;
+} foc_dt_cal_t;
 
 /* Live command targets (RAM-only, cleared/held safely on mode switch) */
 typedef struct {
@@ -186,6 +277,12 @@ typedef struct {
     int32_t  pos_cdeg;          /* 0.01 deg, multi-turn relative to pos_zero */
     int32_t  pos_ref_cdeg;
     int32_t  theta_e_mrad;
+
+    /* Phase 3 compensation summary */
+    uint32_t cog_valid;
+    int32_t  cog_rms_c10;
+    int32_t  cog_peak_c10;
+    int32_t  cog_fric_c10;
 } axis_telem_t;
 
 const char *foc_state_name(uint32_t st);

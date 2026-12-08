@@ -91,8 +91,15 @@ bool bsp_board_clock_and_timers_init(uint32_t *reset_flags_out)
 
 bool bsp_board_watchdog_init(void)
 {
-    /* ~20 ms timeout on IRC32K / 4 (8 kHz -> 160 ticks = 20 ms) */
-    if (fwdgt_config(159U, FWDGT_PSC_DIV4) != SUCCESS) {
+    /* Freeze FWDGT and PWM/timebase timers during SWD debug halt so OpenOCD probe never trips FWDGT/TIMING */
+    dbg_periph_enable(DBG_FWDGT_HOLD);
+    dbg_periph_enable(DBG_TIMER0_HOLD);
+    dbg_periph_enable(DBG_TIMER1_HOLD);
+    dbg_periph_enable(DBG_TIMER7_HOLD);
+
+    /* ~80 ms timeout on IRC32K / 4 (8 kHz -> 640 ticks = 80 ms):
+     * Fast hardware failsafe while giving 4x margin over GD32F527 4 KB page erase (~15-20 ms). */
+    if (fwdgt_config(639U, FWDGT_PSC_DIV4) != SUCCESS) {
         return false;
     }
     fwdgt_counter_reload();

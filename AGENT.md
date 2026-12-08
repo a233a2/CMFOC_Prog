@@ -50,7 +50,7 @@ Board differences are isolated in `firmware/bsp/bsp_board.h` via `CMFOC_HW_REV_3
 | **CAN0 (`SIT1042AT/3`)** | `PB8` RX / `PB9` TX (`AF9`), `PC12` `CAN_STB` (LOW=normal), 120 Ω onboard | Same |
 | **USART2 Debug/Host** | `PC10` TX / `PC11` RX (`AF7`), **1,500,000 bps** 8N1 (exact div=20 @ 30 MHz) | Same |
 | **Status LED2** | `PC13` open-drain, **LOW = ON** | Same |
-| **NVM Flash Storage** | Bank 1 Page 0 (`0x08200000`, 4 KB, 64-bit ECC doubleword + CRC32) | Same (Bank 1 isolated from Bank 0 firmware!) |
+| **NVM Flash Storage** | Bank 1 Page 0 (`0x08200000`, cfg+ALIGN+fric+DT) + Page 1 (`0x08201000`, 2×256-bin Anti-Cogging LUTs), 64-bit ECC + CRC32 | Same (Bank 1 isolated from Bank 0 firmware!) |
 
 ### Critical Timing & Safety Invariants (DO NOT BREAK!)
 1. **180° Interleaved PWM**: `TIMER0` and `TIMER7` run 20 kHz center-aligned PWM (`TOP = 3000`, deadtime `60 ticks = 500 ns`), started 180° (`25 µs`) out of phase so M1 and M2 ADC ISRs never collide.
@@ -63,6 +63,8 @@ Board differences are isolated in `firmware/bsp/bsp_board.h` via `CMFOC_HW_REV_3
    - `15`: `SysTick_IRQn` (1 ms system tick)
 4. **Hardware Break (`OAEN=0`)**: Never enable automatic output recovery (`OAEN`). Hardware BKIN faults must latch OFF until explicit user `CLEAR`.
 5. **Safe Boot**: Both power bridges initialize LOW as GPIO before timers start and remain OFF (`AXIS_READY`) on boot. Motors NEVER auto-spin on power-up.
+6. **GD32F527 Bank 1 Flash Read/Write Stall Rule**: Reading or erasing Bank 1 (`0x08200000+`) stalls Bank 0 instruction fetch on GD32F527 (~100 µs for 2.1 KB CRC read, ~15–20 ms per 4 KB page erase). Therefore: (a) NEVER read Bank 1 Flash while `ADC_IRQn` is active — cache `flash_store_info_t` in SRAM; (b) ALWAYS bracket `SAVE`, `LOAD`, and `ERASE` with `bsp_pwm_adc_suspend_for_nvm()` / `resume_after_nvm()`; (c) keep `FWDGT` timeout ≥ `80 ms` (with pre-feed before each page erase) and freeze `FWDGT` + `TIMER0/1/7` in `DBG` during SWD halt.
+7. **20 kHz ISR Single-Precision FPU & Stack Rule**: Cortex-M33 has a single-precision FPU (`fpv5-sp-d16`). Never use `double` arithmetic inside the 20 kHz ADC ISR (`__aeabi_dadd` adds >10 µs and trips `FAULT_TIMING`). Linker `__stack_size` is set to `16 KB` (`gd32f527xM_flash.ld`).
 
 ---
 
@@ -94,7 +96,8 @@ CMFOC3_Progrem/
 │   │   ├── foc_types.h             # States, modes, fault bitmasks, motor/loop params, telemetry
 │   │   ├── foc_observer.h/.c       # Critically-damped alpha-beta Luenberger observer (int32 turns + frac)
 │   │   ├── foc_axis.h/.c           # 20 kHz current loop + 2 kHz outer loop (Open/Torque/Speed/Pos/MIT)
-│   │   └── foc_calibration.h/.c    # Auto ALIGN (bidirectional sweep) + Phase 3 cogging/friction hooks
+│   │   ├── foc_comp.h/.c           # 256-bin ILC anti-cogging, 10-pt OLS friction ID, 6-pt deadtime+Rs ID
+│   │   └── foc_stepcap.h/.c        # Onboard 512-sample 20 kHz current / 1 kHz speed step capture engine
 │   ├── protocol/
 │   │   ├── proto_uart.h/.c         # Hybrid 1.5 Mbps UART: ASCII CLI + 0xAA 0xBB CRC16 binary frames
 │   │   └── proto_can.h/.c          # Unified CMFOC CAN v1.0 (MIT native + mode/upload/query/safety)
@@ -110,7 +113,8 @@ CMFOC3_Progrem/
     ├── build.ps1                   # CLI ARM GCC build (mirrors EIDE config)
     ├── export.ps1                  # Post-build HEX/BIN/size helper
     ├── flash.ps1                   # OpenOCD + DAPLink flash & probe script
-    └── bench_verify.py             # Automated real-hardware bench verification script
+    ├── bench_verify.py             # Automated Phase 1/2 hardware bench verification script
+    └── verify_phase3.py            # Automated Phase 3 full calibration, step & CAN bench verifier
 ```
 
 ---
@@ -162,11 +166,11 @@ CMFOC3_Progrem/
 - [x] **CMFOC Studio** Python GUI (PySide6 6.12 + PyQtGraph 0.14): Obsidian Lab dark UI, 60 fps multi-channel scope, vector rotor dials, dual-axis dashboard, live tuning, calibration, CAN/SLCAN panel, diagnostics console
 - [x] Automated unit tests (`tests/test_protocol.py`: 4/4 PASS) + live hardware & GUI verification + GitHub repo creation & push
 
-### Phase 3 — Advanced Compensation, Step Capture & Full CAN Suite (`v1.0.0-rc.1`) *(Next Stage)*
-- [ ] High-rate 20 kHz current step & 2 kHz speed step onboard capture + GUI bandwidth (`0.35/tr`) analyzer
-- [ ] Anti-Cogging 256-bin bidirectional ILC calibration + GUI LUT visualization + Flash storage
-- [ ] Friction identification & smooth Coulomb/viscous compensation + Deadtime voltage compensation
-- [ ] Full CANable/PCAN live CAN tester & bilateral demo integrated in CMFOC Studio + bench verification on `COM13`
+### Phase 3 — Advanced Compensation, Step Capture & Full CAN Suite (`v1.0.0-rc.1`) *(Complete)*
+- [x] High-rate 20 kHz current step & 1 kHz speed step onboard capture (`foc_stepcap.c`, 512 samples) + GUI bandwidth (`0.35/tr`, overshoot, settling) analyzer
+- [x] Anti-Cogging 256-bin bidirectional ILC calibration (`foc_comp.c`) + GUI 360° waveform & 1×..48× harmonic order FFT + Bank 1 Page 1 (`0x08201000`) Flash persistence
+- [x] 10-point bidirectional OLS friction identification & smooth Coulomb/viscous feedforward + 6-point locked-rotor deadtime (+ Rs) ID & 20 kHz alpha-beta voltage compensation
+- [x] Full CANable/SLCAN live CAN tester (`0x03` structured mode/target, M1/M2 live feedback cards) & 50 Hz bilateral MIT haptic teleop demo integrated in CMFOC Studio + bench verification on `COM13`
 
 ### Phase 4 — Release Packaging, Sensorless & CMFOC 3.1 (`v1.0.0` / `v1.1.0`) *(Future)*
 - [ ] PyInstaller Windows EXE packaging + full user/protocol manuals + GitHub Release `v1.0.0`
@@ -201,3 +205,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\host\run_studio.ps1
 | 2026-12-08 | `v1.0.0-beta.1` (Phase 1 & 2 Complete) | Full modular firmware (`-Wall -Wextra -Werror`, Flash ~76.9 KB / RAM ~15.3 KB) with 1.5 Mbps Circular RX DMA (`DMA0 CH1 SUBPERI4`), 20 kHz dual interleaved FOC (~1.6–1.7 µs idle / ~12 µs active peak ISR), Bank 1 Flash NVM with NVM ISR suspend/resume guard, and CMFOC CAN v1.0. Bench PASS: 500 Hz binary telemetry (1524 frames/3s, 0 CRC err, 0 gaps, 0 RX err), live CANable 2.0 version/status/MIT queries PASS, dual ALIGN + Flash SAVE (`saves=4`) PASS, dual SPEED (`M1=+60.31 / M2=-60.06 RPM`) PASS, dual POS (`M1=+180.00° / M2=-180.00°`) PASS. Built & live-verified **CMFOC Studio** PySide6 + PyQtGraph GUI + 4/4 host unit tests PASS. |
 | 2026-12-08 | GUI Smoothness & M1 Ripple Diagnosis | Diagnosed M1 vs M2 speed ripple via 500 Hz FFT & A/B sweeps (physical M1 cogging/detent ~2.5–3× stronger than M2 + 36 Hz phase-margin peak; raising `pll=200, lpf=350, kp=0.010, ki=0.25` cuts M1 std 39.6→27.1 RPM; Phase 3 Anti-Cogging ILC will cut the rest). Upgraded `RotorDialGauge` to 25 FPS smooth kinematic animation (toggleable), throttled text readouts to 10 Hz, and replaced full-array `np.concatenate` in `OscilloscopeWidget` with O(visible) tail slicing (`0.60 ms/frame` after 35k-sample wraparound). |
 | 2026-12-08 | M1 `BUS_RANGE` Fix (`ADC1` Window Alignment) | Root-caused M1-only `FAULT_BUS_RANGE` during `TORQUE` (`Duty ≥ 64%`): `ADC1` Rank 1 (`VBUS`, previously `144` cycles → `+5.57 µs` past peak) overlapped M1's MOSFET switching edge (`+4.50 µs` at 64% duty), coupling a `+9.4 V` transient (`vbus_mm = 22.32–33.36 V, trip = 33.357 V`), while M2 (`ADC0`, early `-2.5 µs` trigger) stayed `23.85–23.98 V`. Aligned `ADC1` VBUS `144→56` cyc (`+2.63 µs`), `ADC2` T1/T2 `56→15` cyc (`3.18 µs < 3.63 µs`), `ADC0` VBUS `84→56` cyc (`+2.88 µs`), added 4-sample (`200 µs`) `bus_fault_streak` deglitch and `vbus_mm` status diagnostics. Live verified: M1/M2 `TORQUE +0.10A/+0.25A`, dual `±0.25A` reversals, `VLIM=11.8V`, dual `±1200 RPM`, and `bench_verify --mode static` all PASS (`M1/M2 vbus_mm = 23.81–24.61 V`, `trip=0`, `T1/T2 = 24.4/25.4 °C`, `rxerr=0`). |
+| 2026-12-08 | `v1.0.0-rc.1` (Phase 3 Complete) | Implemented `foc_comp.c` (256-bin bidirectional ILC anti-cogging, 10-pt OLS friction ID/FF, 6-pt locked-rotor closed-loop deadtime+Rs ID & 20 kHz voltage comp), `foc_stepcap.c` (512-sample 20 kHz d/q-axis current & 1 kHz speed step capture + non-blocking UART dump pumps), Bank 1 Page 1 (`0x08201000`) LUT persistence with SRAM-cached `flash_store_info` (eliminating GD32F527 Bank 1 read arbiter stall), 16 KB stack, 80 ms `FWDGT` + `DBG_*_HOLD`. Live CMFOC 3.0 bench PASS: `DTCAL` M1 `187.0 ns / Rs=8.174 Ω`, M2 `269.1 ns / Rs=8.079 Ω`; `COGCAL` M1 ILC×2 `rms=21.47 mA (36× harmonic 22 mA)` / M2 `9.68 mA` → 60 RPM ripple crushed **M1 `40.15 → 22.07 RPM (-45.0%)`**, **M2 `12.7 → 5.69 RPM (-55.2%)`**; `FRICCAL` M1 `14.24 mA + 6.41 µA/RPM (RMS 0.34 mA)` / M2 `14.09 mA + 6.17 µA/RPM (RMS 0.09 mA)`; Bank 1 Page 0+1 survives reflash & `SAVE`/`LOAD` with 0 resets/faults; 20 kHz current step M1 `tr=1.85 ms, BW=189 Hz, OS=4.3%, ss_err=+0.2 mA` / M2 `tr=1.52 ms, BW=231 Hz, ss_err=-0.2 mA`; live CANable (`COM13`) `0x03` 90 RPM speed control & dual MIT FB PASS; peak 20 kHz ISR `11.4 µs`, `rxerr=0, txdrop=0, i2c fail=0`. Upgraded CMFOC Studio 3-subtab Calibration/Step Workbench & Bilateral CAN Teleop UI + 7/7 host unit tests PASS. |

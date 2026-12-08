@@ -172,7 +172,7 @@ class MainWindow(QMainWindow):
         if not self._uart.is_connected:
             return
         hz = int(self._cmb_rate.currentData())
-        for cmd in ("VERSION", "BOARD", "STATUS", "PARAMS ALL", "CAN SHOW", f"TELEM BIN {hz}"):
+        for cmd in ("VERSION", "BOARD", "STATUS", "PARAMS ALL", "COMP ALL", "CAN SHOW", f"TELEM BIN {hz}"):
             self._uart.send_command(cmd)
 
     def _on_rate_changed(self) -> None:

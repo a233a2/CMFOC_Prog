@@ -69,6 +69,16 @@ def pack_mit_cmd(r: MitRange, p: float, v: float, kp: float, kd: float, t_ff: fl
     ])
 
 
+def pack_can_target_cmd(mode_id: int, value: float) -> bytes:
+    """Pack CMFOC CAN v1.0 structured target command (0x100+node): [0x03, mode, f32_le, 0, 0]."""
+    return struct.pack("<BBfBB", 0x03, mode_id & 0xFF, float(value), 0, 0)
+
+
+def pack_can_upload_cmd(period_ms: int, pos_multi: bool = True) -> bytes:
+    """Pack CMFOC CAN v1.0 periodic upload config (0x100+node): [0x04, per_lo, per_hi, multi, ...]."""
+    return struct.pack("<BHBBBBB", 0x04, max(0, min(5000, int(period_ms))), 1 if pos_multi else 0, 0, 0, 0, 0)
+
+
 def unpack_mit_fb(r: MitRange, data: bytes) -> Optional[dict]:
     if len(data) < 6:
         return None
