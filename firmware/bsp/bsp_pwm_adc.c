@@ -111,30 +111,34 @@ static void init_adcs(void)
     adc_deinit();
     adc_clock_config(ADC_ADCCK_PCLK2_DIV2); /* 30 MHz ADC clock */
 
-    /* ADC1 (M1 primary): Rank0=M1_IA(CH10), Rank1=VBUS */
+    /* ADC1 (M1 primary): Rank0=M1_IA(CH10,28), Rank1=VBUS(56) -> 109 cyc = 3.63 us.
+     * Starts at -1.00 us -> finishes at +2.63 us, strictly inside the +/-3.125 us
+     * zero-switching quiet window even at max 75% duty spread! */
     adc_special_function_config(ADC1, ADC_SCAN_MODE, ENABLE);
     adc_data_alignment_config(ADC1, ADC_DATAALIGN_RIGHT);
     adc_channel_length_config(ADC1, ADC_INSERTED_CHANNEL, 2U);
     adc_inserted_channel_config(ADC1, 0U, ADC_CHANNEL_10,  ADC_SAMPLETIME_28);
-    adc_inserted_channel_config(ADC1, 1U, BSP_ADC_VBUS_CH, ADC_SAMPLETIME_144);
+    adc_inserted_channel_config(ADC1, 1U, BSP_ADC_VBUS_CH, ADC_SAMPLETIME_56);
     adc_enable(ADC1);
 
-    /* ADC2 (M1 secondary + NTC temps): Rank0=M1_IB(CH11), Rank1=T1, Rank2=T2 */
+    /* ADC2 (M1 secondary + NTC temps): Rank0=M1_IB(28), Rank1=T1(15), Rank2=T2(15)
+     * -> 95.5 cyc = 3.18 us, strictly finishing BEFORE ADC1 (3.63 us) fires EOIC! */
     adc_special_function_config(ADC2, ADC_SCAN_MODE, ENABLE);
     adc_data_alignment_config(ADC2, ADC_DATAALIGN_RIGHT);
     adc_channel_length_config(ADC2, ADC_INSERTED_CHANNEL, 3U);
     adc_inserted_channel_config(ADC2, 0U, ADC_CHANNEL_11, ADC_SAMPLETIME_28);
-    adc_inserted_channel_config(ADC2, 1U, BSP_ADC_T1_CH,  ADC_SAMPLETIME_56);
-    adc_inserted_channel_config(ADC2, 2U, BSP_ADC_T2_CH,  ADC_SAMPLETIME_56);
+    adc_inserted_channel_config(ADC2, 1U, BSP_ADC_T1_CH,  ADC_SAMPLETIME_15);
+    adc_inserted_channel_config(ADC2, 2U, BSP_ADC_T2_CH,  ADC_SAMPLETIME_15);
     adc_enable(ADC2);
 
-    /* ADC0 (M2 via TIMER7 CH3 SWICST): Rank0=M2_IA(CH12), Rank1=M2_IB(CH13), Rank2=VBUS */
+    /* ADC0 (M2 via TIMER7 CH3 SWICST): Rank0=M2_IA(28), Rank1=M2_IB(28), Rank2=VBUS(56)
+     * -> 149.5 cyc = 4.98 us from -2.10 us -> finishes at +2.88 us (< +3.125 us). */
     adc_special_function_config(ADC0, ADC_SCAN_MODE, ENABLE);
     adc_data_alignment_config(ADC0, ADC_DATAALIGN_RIGHT);
     adc_channel_length_config(ADC0, ADC_INSERTED_CHANNEL, 3U);
     adc_inserted_channel_config(ADC0, 0U, ADC_CHANNEL_12,  ADC_SAMPLETIME_28);
     adc_inserted_channel_config(ADC0, 1U, ADC_CHANNEL_13,  ADC_SAMPLETIME_28);
-    adc_inserted_channel_config(ADC0, 2U, BSP_ADC_VBUS_CH, ADC_SAMPLETIME_84);
+    adc_inserted_channel_config(ADC0, 2U, BSP_ADC_VBUS_CH, ADC_SAMPLETIME_56);
     adc_enable(ADC0);
 
     bsp_delay_ms(2U);

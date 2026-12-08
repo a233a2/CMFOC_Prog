@@ -36,11 +36,15 @@ typedef struct {
     uint32_t     reset_flags;
     uint32_t     enc_loop_us_max;
     uint32_t     timing_diag[4];
+    uint32_t     vbus_min_mv[2];
+    uint32_t     vbus_max_mv[2];
+    uint32_t     trip_bus_mv[2];
     axis_telem_t ax[2];
 } board_runtime_t;
 
 volatile board_runtime_t g_board = {
     .magic = BOARD_TELEM_MAGIC,
+    .vbus_min_mv = { UINT32_MAX, UINT32_MAX },
     .ax = {
         { .min_write_ticks = UINT32_MAX },
         { .min_write_ticks = UINT32_MAX }
@@ -57,6 +61,7 @@ typedef struct {
     uint32_t          next_state;
     uint32_t          prev_samples;
     uint32_t          overtemp_ms;
+    uint8_t           bus_fault_streak;
     volatile uint32_t pending;
     volatile uint8_t  cal_done_flag;
 } drive_axis_t;
@@ -184,6 +189,10 @@ static void begin_bootstrap(drive_axis_t *d, uint32_t target_state)
 
     t->peak_ma         = 0U;
     t->min_write_ticks = UINT32_MAX;
+    g_board.vbus_min_mv[d->idx] = UINT32_MAX;
+    g_board.vbus_max_mv[d->idx] = 0U;
+    g_board.trip_bus_mv[d->idx] = 0U;
+    d->bus_fault_streak         = 0U;
     d->bootstrap_ticks = 0U;
     d->next_state      = target_state;
     if (target_state == AXIS_ENC_CAL) {
@@ -281,9 +290,16 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
         trip_axis(d, FAULT_DRIVER_BKIN);
         goto done_isr;
     }
+    if (bus_mv < g_board.vbus_min_mv[idx]) { g_board.vbus_min_mv[idx] = bus_mv; }
+    if (bus_mv > g_board.vbus_max_mv[idx]) { g_board.vbus_max_mv[idx] = bus_mv; }
     if (!bus_run_ok(bus_mv)) {
-        trip_axis(d, FAULT_BUS_RANGE);
-        goto done_isr;
+        if (++d->bus_fault_streak >= 4U) {
+            g_board.trip_bus_mv[idx] = bus_mv;
+            trip_axis(d, FAULT_BUS_RANGE);
+            goto done_isr;
+        }
+    } else {
+        d->bus_fault_streak = 0U;
     }
 
     const float iu     = (float)((int32_t)s->raw_u - (int32_t)t->zero_u) * BSP_PHASE_A_PER_COUNT;
@@ -616,7 +632,7 @@ static void reply_status(void)
             "M%u st=%s flt=%s mode=%s brg=%u z=%lu/%lu pk=%lumA id=%ld iq=%ld(ref=%ld) "
             "vd=%ld vq=%ld rpm=%ld.%ld(ref=%ld.%ld) pos=%ld.%02lddeg(ref=%ld.%02ld) "
             "enc=%lu(ok=%u,cal=%u,dir=%ld,z0=%ld,err=%ld.%02ld) "
-            "i2c(p=%u,st=0x%02X,agc=%u,mag=%u,ok=%lu,fail=%lu) cyc=%lu\r\n",
+            "i2c(p=%u,st=0x%02X,agc=%u,mag=%u,ok=%lu,fail=%lu) cyc=%lu vbus_mm=%lu/%lu(trip=%lu)\r\n",
             i + 1U, foc_state_name(a.state), foc_fault_name(a.fault), foc_mode_name(a.mode),
             (unsigned)a.bridge_on, (unsigned long)a.zero_u, (unsigned long)a.zero_v,
             (unsigned long)a.peak_ma, (long)a.id_ma, (long)a.iq_ma, (long)a.iq_ref_ma,
@@ -630,7 +646,9 @@ static void reply_status(void)
             (long)(a.cal_err_cdeg / 100), (long)labs((long)(a.cal_err_cdeg % 100)),
             (unsigned)ed->present, (unsigned)ed->status, (unsigned)ed->agc,
             (unsigned)ed->magnitude, (unsigned long)ed->ok, (unsigned long)ed->fail,
-            (unsigned long)a.max_cycles);
+            (unsigned long)a.max_cycles,
+            (unsigned long)g_board.vbus_min_mv[i], (unsigned long)g_board.vbus_max_mv[i],
+            (unsigned long)g_board.trip_bus_mv[i]);
         (void)bsp_uart_puts(buf);
     }
 }
