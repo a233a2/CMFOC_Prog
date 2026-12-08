@@ -65,10 +65,6 @@ class CanTab(QWidget):
         self._mit_timer.setInterval(50)  # 20 Hz continuous MIT stream
         self._mit_timer.timeout.connect(self._send_mit_once)
 
-        self._teleop_timer = QTimer(self)
-        self._teleop_timer.setInterval(20)  # 50 Hz bilateral haptic coupling over CAN
-        self._teleop_timer.timeout.connect(self._step_bilateral)
-
     def _build_ui(self) -> None:
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
@@ -192,17 +188,22 @@ class CanTab(QWidget):
         tv = QVBoxLayout(tbox)
         tv.setContentsMargins(10, 8, 10, 8)
         tv.setSpacing(6)
-        tl = QLabel("🤝 双轴 CAN 力反馈随动演示 (Bilateral MIT Teleop · 50 Hz)")
+        tl = QLabel("🤝 双轴 CAN 力反馈随动 (250 Hz 虚拟耦合轴)")
+        tl.setWordWrap(True)
         tl.setStyleSheet("font-weight: 700; color: #38BDF8;")
-        td = QLabel("将 M1 与 M2 通过 CAN MIT 虚拟弹簧阻尼双向耦合：手拧任一轴，另一轴同步随动并提供真实力反馈。")
+        td = QLabel("后台 250 Hz 被动虚拟耦合轴（中点代理消除 CAN 延迟反相自激）+ 电机端 2 kHz 低滞后阻尼（v_des=0），2208 推荐 Kp=0.02~0.06, Kd=0.0005~0.0009，支持在线实时微调。")
         td.setWordWrap(True)
         td.setProperty("class", "Muted")
         tv.addWidget(tl)
         tv.addWidget(td)
 
         tr = QHBoxLayout()
-        self._tele_kp = self._dspin(0.0, 0.50, 0.04, 3, "")
-        self._tele_kd = self._dspin(0.0, 0.02, 0.0015, 4, "")
+        self._tele_kp = self._dspin(0.0, 0.15, 0.040, 3, "")
+        self._tele_kp.setSingleStep(0.005)
+        self._tele_kd = self._dspin(0.0, 0.02, 0.0007, 4, "")
+        self._tele_kd.setSingleStep(0.0001)
+        self._tele_kp.valueChanged.connect(self._on_tele_gain_changed)
+        self._tele_kd.valueChanged.connect(self._on_tele_gain_changed)
         self._btn_teleop = QPushButton("启动双轴随动")
         self._btn_teleop.setObjectName("PrimaryBtn")
         self._btn_teleop.setCheckable(True)
@@ -328,7 +329,8 @@ class CanTab(QWidget):
         self._mit_p = self._dspin(-12.5, 12.5, 0.0, 2, " rad")
         self._mit_v = self._dspin(-45.0, 45.0, 0.0, 2, " r/s")
         self._mit_kp = self._dspin(0.0, 500.0, 0.03, 3, "")
-        self._mit_kd = self._dspin(0.0, 5.0, 0.001, 4, "")
+        self._mit_kd = self._dspin(0.0, 5.0, 0.0006, 4, "")
+        self._mit_kd.setSingleStep(0.0001)
         self._mit_t = self._dspin(-18.0, 18.0, 0.0, 3, " Nm")
 
         mg.addWidget(QLabel("P_des:"), 0, 0)
@@ -417,8 +419,8 @@ class CanTab(QWidget):
             self._tx_cnt += 1
         else:
             self._rx_cnt += 1
-        if self._teleop_timer.isActive() and (self._rx_cnt + self._tx_cnt) % 10 != 0:
-            return  # Decimate table logging during 50 Hz bilateral demo to keep UI silky
+        if self._slcan.bilateral_active and (self._rx_cnt + self._tx_cnt) % 8 != 0:
+            return  # Keep table responsive during 200 Hz bilateral demo
         if self._tbl.rowCount() >= 80:
             self._tbl.removeRow(0)
         row = self._tbl.rowCount()
@@ -483,16 +485,28 @@ class CanTab(QWidget):
             self._mit_timer.stop()
 
     def _prepare_bilateral(self) -> None:
+        self._btn_teleop.setChecked(False)
         self._send_uart("STOP ALL")
         self._send_uart("ZERO ALL")
         self._send_uart("CAN MODE ENABLE")
-        if self._slcan.is_connected:
-            m1_id = self._spn_m1_rx.value()
-            m2_id = self._spn_m2_rx.value()
-            for nid in (m1_id, m2_id):
-                self._send_special(CMD_MODE_MIT, nid)
-                self._send_special(CMD_ZERO_POS, nid)
-                self._send_special(CMD_ENABLE, nid)
+        # Wait 180 ms so UART CAN_ENABLE finishes before CANable sends MIT enable frames
+        QTimer.singleShot(180, self._finish_prepare_bilateral)
+
+    def _finish_prepare_bilateral(self) -> None:
+        if not self._slcan.is_connected:
+            return
+        m1_id = self._spn_m1_rx.value()
+        m2_id = self._spn_m2_rx.value()
+        for nid in (m1_id, m2_id):
+            self._send_special(CMD_MODE_MIT, nid)
+            time.sleep(0.004)
+            self._send_special(CMD_ZERO_POS, nid)
+            time.sleep(0.004)
+            self._send_special(CMD_ENABLE, nid)
+            time.sleep(0.004)
+
+    def _on_tele_gain_changed(self) -> None:
+        self._slcan.update_bilateral(self._tele_kp.value(), self._tele_kd.value())
 
     def _toggle_bilateral(self, checked: bool) -> None:
         if checked:
@@ -501,38 +515,18 @@ class CanTab(QWidget):
                 return
             self._chk_mit_loop.setChecked(False)
             self._btn_teleop.setText("停止双轴随动")
-            self._teleop_timer.start()
+            self._slcan.start_bilateral(
+                m1_id=self._spn_m1_rx.value(),
+                m2_id=self._spn_m2_rx.value(),
+                master_id=self._spn_master.value(),
+                mit_range=self._mit_range,
+                kp=self._tele_kp.value(),
+                kd=self._tele_kd.value(),
+                rate_hz=250.0,
+            )
         else:
-            self._teleop_timer.stop()
+            self._slcan.stop_bilateral()
             self._btn_teleop.setText("启动双轴随动")
-            if self._slcan.is_connected:
-                # Send zero-stiffness safe MIT frames before pausing
-                z = pack_mit_cmd(self._mit_range, 0.0, 0.0, 0.0, 0.0, 0.0)
-                self._slcan.send_std(self._spn_m1_rx.value(), z)
-                self._slcan.send_std(self._spn_m2_rx.value(), z)
-
-    def _step_bilateral(self) -> None:
-        if not self._slcan.is_connected:
-            self._btn_teleop.setChecked(False)
-            return
-        m1_id = self._spn_m1_rx.value()
-        m2_id = self._spn_m2_rx.value()
-        fb1 = self._latest_fb.get(1)
-        fb2 = self._latest_fb.get(2)
-        if fb1 is None or fb2 is None:
-            # Ping both axes with zero stiffness to seed feedback first
-            z = pack_mit_cmd(self._mit_range, 0.0, 0.0, 0.0, 0.0, 0.0)
-            self._slcan.send_std(m1_id, z)
-            self._slcan.send_std(m2_id, z)
-            return
-
-        kp = self._tele_kp.value()
-        kd = self._tele_kd.value()
-        # Symmetric virtual spring-damper coupling between M1 and M2
-        p1_cmd = pack_mit_cmd(self._mit_range, fb2["pos_rad"], fb2["vel_rads"], kp, kd, 0.0)
-        p2_cmd = pack_mit_cmd(self._mit_range, fb1["pos_rad"], fb1["vel_rads"], kp, kd, 0.0)
-        self._slcan.send_std(m1_id, p1_cmd)
-        self._slcan.send_std(m2_id, p2_cmd)
 
     def _on_slcan_frame(self, cid: int, data: bytes) -> None:
         summary = ""
@@ -582,5 +576,4 @@ class CanTab(QWidget):
 
     def shutdown(self) -> None:
         self._mit_timer.stop()
-        self._teleop_timer.stop()
         self._slcan.disconnect_slcan()

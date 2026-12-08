@@ -236,8 +236,10 @@ typedef struct {
     /* Exact multi-turn angle: turns * 2*pi + frac_rad (no float32 drift!) */
     int32_t  turns;
     float    frac_rad;
+    float    prev_meas_rad;     /* previous glitch-checked raw angle [rad] */
     float    pll_omega;         /* mech rad/s (raw encoder frame) */
     float    omega_filt;        /* filtered mech rad/s (signed electrical-forward frame) */
+    float    omega_fast;        /* low-phase-lag 1st-order derivative [rad/s] for MIT damping */
     double   pos_zero_deg;      /* user zero offset [deg] */
 } foc_observer_t;
 

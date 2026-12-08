@@ -58,12 +58,14 @@ axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
     const float meas_rad = (float)obs->raw * (FOC_TWO_PI / 4096.0f);
 
     if (!obs->seeded) {
-        obs->turns       = 0;
-        obs->frac_rad    = meas_rad;
-        obs->pll_omega   = 0.0f;
-        obs->omega_filt  = 0.0f;
-        obs->seeded      = 1U;
-        obs->sample_tick = isr_tick;
+        obs->turns         = 0;
+        obs->frac_rad      = meas_rad;
+        obs->prev_meas_rad = meas_rad;
+        obs->pll_omega     = 0.0f;
+        obs->omega_filt    = 0.0f;
+        obs->omega_fast    = 0.0f;
+        obs->seeded        = 1U;
+        obs->sample_tick   = isr_tick;
     } else {
         float pred_frac    = obs->frac_rad + obs->pll_omega * BSP_OUTER_DT_S;
         int32_t pred_turns = obs->turns;
@@ -73,15 +75,19 @@ axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
         float err = foc_wrap_pi(meas_rad - pred_frac);
 
         /* Reject impossible single-sample I2C glitch */
+        bool glitch = false;
         if (fabsf(err) > FOC_ENC_GLITCH_RAD) {
+            glitch = true;
             ++obs->glitch_count;
             if (obs->glitch_count >= 6U) {
                 if (bridge_active) {
                     return FAULT_ENC_LOSS;
                 }
-                obs->frac_rad     = meas_rad;
-                obs->pll_omega    = 0.0f;
-                obs->glitch_count = 0U;
+                obs->frac_rad      = meas_rad;
+                obs->prev_meas_rad = meas_rad;
+                obs->pll_omega     = 0.0f;
+                obs->omega_fast    = 0.0f;
+                obs->glitch_count  = 0U;
             }
             err = 0.0f;
         } else {
@@ -104,6 +110,17 @@ axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
         obs->turns       = next_turns;
         obs->frac_rad    = next_frac;
         obs->sample_tick = isr_tick;
+
+        /* Low-phase-lag 1st-order band-limited derivative (140 Hz) for MIT impedance damping.
+         * Recovers ~38 deg phase margin at 50-80 Hz vs 3rd-order (PLL + LPF) omega_filt. */
+        if (!glitch) {
+            const float d_meas  = foc_wrap_pi(meas_rad - obs->prev_meas_rad);
+            obs->prev_meas_rad  = meas_rad;
+            const float raw_vel = foc_clipf((float)obs->dir * (d_meas * (float)BSP_OUTER_HZ), -400.0f, 400.0f);
+            const float wd      = FOC_TWO_PI * 140.0f;
+            const float ad      = (wd * BSP_OUTER_DT_S) / (1.0f + wd * BSP_OUTER_DT_S);
+            obs->omega_fast    += ad * (raw_vel - obs->omega_fast);
+        }
     }
 
     const float omega_signed = (float)obs->dir * obs->pll_omega;

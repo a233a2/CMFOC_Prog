@@ -206,13 +206,16 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
             break;
 
         case MODE_MIT: {
+            /* Pure passive MIT impedance law (uses low-lag 1st-order omega_fast for
+             * high phase margin at 50-100 Hz; no remote-velocity friction bang-bang):
+             *   tau = Kp * (p_des - p) + Kd * (v_des - v) + t_ff
+             * Anti-cogging feedforward runs smoothly in the 20 kHz inner loop. */
             const float pos_rad = (float)(pos_deg * (double)FOC_DEG_TO_RAD);
             const float pos_err = cmd->mit_p_des - pos_rad;
-            const float vel_err = cmd->mit_v_des - e->omega_filt;
+            const float vel_err = cmd->mit_v_des - e->omega_fast;
             const float tau_cmd = cmd->mit_kp * pos_err + cmd->mit_kd * vel_err + cmd->mit_t_ff;
             const float kt      = foc_config_kt(cfg);
-            const float ff_fr   = foc_fric_feedforward_a(cfg, cmd->mit_v_des * FOC_RADS_TO_RPM);
-            ax->iq_cmd          = foc_clipf(tau_cmd / kt + ff_fr, -iq_lim, iq_lim);
+            ax->iq_cmd          = foc_clipf(tau_cmd / kt, -iq_lim, iq_lim);
             ax->spd_ref_rads    = cmd->mit_v_des;
             ax->spd_int         = ax->iq_cmd;
             t->rpm_ref_c10      = foc_round_i32(cmd->mit_v_des * FOC_RADS_TO_RPM * 10.0f);
