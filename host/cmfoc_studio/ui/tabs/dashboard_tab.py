@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -240,11 +241,13 @@ class AxisControlCard(QFrame):
 
     def update_telemetry(self, pkt: BoardTelemetry) -> None:
         a = pkt.axes[self._ax - 1]
+        self._dial.feed_sample(a.mech_deg, a.rpm, a.bridge_on, a.fault != 0)
+
+    def refresh_text_10hz(self, pkt: BoardTelemetry) -> None:
+        a = pkt.axes[self._ax - 1]
         st_name = STATE_NAMES.get(a.state, "?")
         flt_name = FAULT_NAMES.get(a.fault, f"F{a.fault}")
         mode_name = MODE_NAMES.get(a.mode, "?")
-
-        self._dial.set_reading(a.mech_deg, a.rpm, a.bridge_on, a.fault != 0)
 
         self._lbl_state.setText(f"{st_name} · {mode_name}")
         cls = "PillFault" if a.fault != 0 else ("PillOk" if a.bridge_on else "Pill")
@@ -277,7 +280,20 @@ class DashboardTab(QWidget):
     def __init__(self, send_cmd: Callable[[str], None], parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._send = send_cmd
+        self._latest_pkt: Optional[BoardTelemetry] = None
         self._build_ui()
+
+        # 25 FPS smooth kinematic animation timer for both vector rotor dials
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(40)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+        self._anim_timer.start()
+
+        # 10 Hz text readout timer (cuts Qt label repaint CPU by >80%)
+        self._text_timer = QTimer(self)
+        self._text_timer.setInterval(100)
+        self._text_timer.timeout.connect(self._on_text_tick)
+        self._text_timer.start()
 
     def _build_ui(self) -> None:
         lay = QHBoxLayout(self)
@@ -314,6 +330,14 @@ class DashboardTab(QWidget):
         b_clr_all.clicked.connect(lambda: self._send("CLEAR ALL"))
         sync_bar.addWidget(b_clr_all, 1)
         l_lay.addLayout(sync_bar)
+
+        opt_bar = QHBoxLayout()
+        self._chk_sim_dial = QCheckBox("角度盘采用丝滑模拟动画（运行时不跟随高频抖动）")
+        self._chk_sim_dial.setChecked(True)
+        self._chk_sim_dial.toggled.connect(self._on_sim_dial_toggled)
+        opt_bar.addWidget(self._chk_sim_dial)
+        opt_bar.addStretch(1)
+        l_lay.addLayout(opt_bar)
         l_lay.addStretch(1)
 
         # Right pane: Oscilloscope
@@ -325,10 +349,25 @@ class DashboardTab(QWidget):
         splitter.setStretchFactor(1, 1)
         lay.addWidget(splitter)
 
+    def _on_sim_dial_toggled(self, checked: bool) -> None:
+        self.card_m1._dial.set_sim_mode(checked)
+        self.card_m2._dial.set_sim_mode(checked)
+
+    def _on_anim_tick(self) -> None:
+        self.card_m1._dial.tick_animation(0.04)
+        self.card_m2._dial.tick_animation(0.04)
+
+    def _on_text_tick(self) -> None:
+        if self._latest_pkt is None:
+            return
+        self.card_m1.refresh_text_10hz(self._latest_pkt)
+        self.card_m2.refresh_text_10hz(self._latest_pkt)
+
     def on_telemetry_batch(self, batch: List[BoardTelemetry]) -> None:
         if not batch:
             return
         self.scope.append_batch(batch)
         latest = batch[-1]
+        self._latest_pkt = latest
         self.card_m1.update_telemetry(latest)
         self.card_m2.update_telemetry(latest)

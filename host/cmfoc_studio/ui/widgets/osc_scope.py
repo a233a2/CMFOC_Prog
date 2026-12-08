@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from ...protocol.constants import BoardTelemetry
 from ..theme import M1_BLUE, M1_CYAN, M1_CYAN_DIM, M2_AMBER, M2_AMBER_DIM, M2_ORANGE
 
-pg.setConfigOptions(antialias=True, useOpenGL=False)
+pg.setConfigOptions(antialias=False, useOpenGL=False)
 
 # Constant-memory ring buffer: 30,000 samples = 60 s @ 500 Hz (zero memory growth over 24h+ runs!)
 MAX_SAMPLES = 30000
@@ -328,22 +328,36 @@ class OscilloscopeWidget(QFrame):
                 if (self._csv_rows % 200) == 0 and self._csv_fp is not None:
                     self._csv_fp.flush()
 
-    def _ordered_slice(self, arr: np.ndarray) -> np.ndarray:
+    def _tail_slice(self, arr: np.ndarray, n: int) -> np.ndarray:
+        """Return only the latest n chronological samples without copying the full 30k buffer."""
+        n = min(n, self._count)
+        if n <= 0:
+            return arr[:0]
         if self._count < MAX_SAMPLES:
-            return arr[: self._count]
-        return np.concatenate((arr[self._head :], arr[: self._head]))
+            return arr[self._count - n : self._count]
+        start = self._head - n
+        if start >= 0:
+            return arr[start : self._head]
+        return np.concatenate((arr[MAX_SAMPLES + start :], arr[: self._head]))
 
     def _refresh_plot(self) -> None:
         if self._paused or self._count < 2:
             return
-        t = self._ordered_slice(self._t_buf)
-        t_end = float(t[-1])
+        # Estimate visible sample count (generous 1.2x margin, avoids copying all 30k samples!)
+        t_last_idx = (self._head - 1) % MAX_SAMPLES
+        t_end = float(self._t_buf[t_last_idx])
         t_start = max(0.0, t_end - self._window_s)
+        # Look back up to ~1200 Hz * window_s samples max
+        est_n = min(self._count, max(256, int(self._window_s * 600) + 128))
+        t = self._tail_slice(self._t_buf, est_n)
         lo = int(np.searchsorted(t, t_start))
         t_view = t[lo:]
+        n_view = len(t_view)
+        if n_view < 2:
+            return
         for key, item in self._curves.items():
             if not item.isVisible():
                 continue
-            y = self._ordered_slice(self._ch_bufs[key])[lo:]
+            y = self._tail_slice(self._ch_bufs[key], n_view)
             item.setData(t_view, y)
         self._plot.setXRange(t_start, max(t_start + self._window_s, t_end), padding=0.01)

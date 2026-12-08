@@ -43,6 +43,7 @@ class MainWindow(QMainWindow):
         self._uart.telem_batch.connect(self._on_telem_batch)
         self._uart.stats_updated.connect(self._on_link_stats)
 
+        self._last_hud_update = 0.0
         self._build_ui()
         self._refresh_ports()
 
@@ -201,8 +202,10 @@ class MainWindow(QMainWindow):
     def _on_telem_batch(self, batch: List[BoardTelemetry]) -> None:
         self.tab_dash.on_telemetry_batch(batch)
         last = batch[-1]
-        self._pill_vbus.setText(f"{last.vbus_v:.2f}V")
-        self._pill_temp.setText(f"{last.t1_c:.1f}° / {last.t2_c:.1f}°")
+        if (last.host_time - self._last_hud_update) >= 0.15:
+            self._last_hud_update = last.host_time
+            self._pill_vbus.setText(f"{last.vbus_v:.2f}V")
+            self._pill_temp.setText(f"{last.t1_c:.1f}° / {last.t2_c:.1f}°")
 
     def _on_link_stats(self, fps: float, crc_err: int, seq_gaps: int, kbps: int) -> None:
         self._pill_link.setText(f"{fps:.0f}Hz · {kbps}k · ERR:{crc_err}")
