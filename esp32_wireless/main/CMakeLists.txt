@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "cmfoc_proto.c"
+        "wifi_ap_dns.c"
+        "web_server.c"
+    INCLUDE_DIRS
+        "."
+    EMBED_FILES
+        "../web/index.html"
+        "../web/app.css"
+        "../web/app.js"
+)

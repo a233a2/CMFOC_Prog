@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0B0F17">
+<title>CM-FOC 3 无线调试上位机</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<header class="hud">
+  <div class="hud-row">
+    <div class="brand">
+      <span class="brand-dot" id="dotLink"></span>
+      <span class="brand-title">CM-FOC 3</span>
+      <span class="brand-sub" id="lblBoardTag">Wireless</span>
+    </div>
+    <div class="hud-pills">
+      <span class="pill" id="pillWs">WS 连接中</span>
+      <span class="pill" id="pillLink">UART 等待</span>
+      <button class="btn-icon" id="btnSync" title="同步全部状态与参数">↻ 同步</button>
+    </div>
+  </div>
+  <div class="hud-metrics">
+    <div class="hm"><span>母线 Vbus</span><b id="valVbus">--.- V</b></div>
+    <div class="hm"><span>温度 M1/M2</span><b id="valTemp">-- / -- °C</b></div>
+    <div class="hm"><span>遥测帧/错</span><b id="valRx">0 / 0</b></div>
+  </div>
+</header>
+
+<div class="banner-warn hidden" id="bannerOffline">
+  未检测到 CMFOC 3 UART2 响应（ESP32 RX=GPIO16 / TX=GPIO17 @ 1.5Mbps）。请检查 CMFOC 供电、共地及 TX/RX 交叉接线。
+</div>
+
+<main class="main">
+
+  <!-- TAB 1: MONITOR & LOW-SPEED TEST DRIVE -->
+  <section class="tab-page active" id="page-drive">
+
+    <!-- Dual-Axis Live Cards -->
+    <div class="axis-grid">
+      <article class="card card-m1" id="cardM1">
+        <div class="ax-head">
+          <div class="ax-name"><span class="tag-m1">M1</span><span class="badge" id="m1State">WAIT</span></div>
+          <div class="ax-badges">
+            <span class="badge badge-sns" id="m1Sns">--</span>
+            <span class="badge" id="m1Cal">未校准</span>
+          </div>
+        </div>
+        <div class="ax-big">
+          <div>
+            <div class="big-num m1-color" id="m1Rpm">+0.0</div>
+            <div class="big-sub">RPM · 目标 <span id="m1RpmR">0.0</span></div>
+          </div>
+          <div class="ax-right">
+            <div class="kv-mini"><span>Iq</span><b id="m1Iq">+0.000 A</b></div>
+            <div class="kv-mini"><span>Pos</span><b id="m1Pos">0.0°</b></div>
+            <div class="kv-mini"><span>Vq / Duty</span><b id="m1Vq">0.0V · 0%</b></div>
+            <div class="kv-mini"><span>ISR / 故障</span><b id="m1Flt">NONE</b></div>
+          </div>
+        </div>
+        <div class="ax-actions">
+          <button class="btn btn-ok" data-cmd="START 1">启动</button>
+          <button class="btn btn-warn" data-cmd="STOP 1">停止</button>
+          <button class="btn" data-cmd="ZERO 1">归零</button>
+          <button class="btn" data-cmd="CLEAR 1">清错</button>
+        </div>
+      </article>
+
+      <article class="card card-m2" id="cardM2">
+        <div class="ax-head">
+          <div class="ax-name"><span class="tag-m2">M2</span><span class="badge" id="m2State">WAIT</span></div>
+          <div class="ax-badges">
+            <span class="badge badge-sns" id="m2Sns">--</span>
+            <span class="badge" id="m2Cal">未校准</span>
+          </div>
+        </div>
+        <div class="ax-big">
+          <div>
+            <div class="big-num m2-color" id="m2Rpm">+0.0</div>
+            <div class="big-sub">RPM · 目标 <span id="m2RpmR">0.0</span></div>
+          </div>
+          <div class="ax-right">
+            <div class="kv-mini"><span>Iq</span><b id="m2Iq">+0.000 A</b></div>
+            <div class="kv-mini"><span>Pos</span><b id="m2Pos">0.0°</b></div>
+            <div class="kv-mini"><span>Vq / Duty</span><b id="m2Vq">0.0V · 0%</b></div>
+            <div class="kv-mini"><span>ISR / 故障</span><b id="m2Flt">NONE</b></div>
+          </div>
+        </div>
+        <div class="ax-actions">
+          <button class="btn btn-ok" data-cmd="START 2">启动</button>
+          <button class="btn btn-warn" data-cmd="STOP 2">停止</button>
+          <button class="btn" data-cmd="ZERO 2">归零</button>
+          <button class="btn" data-cmd="CLEAR 2">清错</button>
+        </div>
+      </article>
+    </div>
+
+    <!-- Safe Low-Speed Test Drive Panel -->
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">低速安全试车台</h2>
+          <p class="card-sub" id="lblDriveHint">默认启用现场低速安全限幅；按住点动松手即停</p>
+        </div>
+        <label class="chk-inline">
+          <input type="checkbox" id="chkHighRange">
+          <span>扩展限幅</span>
+        </label>
+      </div>
+
+      <div class="seg-row">
+        <div class="seg-group" id="segDriveAxis">
+          <button class="seg active" data-val="1">M1</button>
+          <button class="seg" data-val="2">M2</button>
+          <button class="seg" data-val="ALL">双路 ALL</button>
+        </div>
+      </div>
+
+      <div class="seg-row">
+        <div class="seg-group" id="segDriveMode">
+          <button class="seg active" data-val="SPEED">速度 SPEED</button>
+          <button class="seg" data-val="TORQUE">力矩 IQ</button>
+          <button class="seg" data-val="POS">位置 POS</button>
+          <button class="seg" data-val="OPEN">开环 OPEN</button>
+        </div>
+      </div>
+
+      <!-- Hold-to-Jog Safe Deck -->
+      <div class="jog-box">
+        <div class="jog-head">
+          <span>按住点动 (松手自动 STOP)</span>
+          <span class="mono" id="lblJogSpeed">点动量: 40 RPM</span>
+        </div>
+        <div class="jog-btns">
+          <button class="btn btn-jog" id="btnJogNeg">◀ 按住反转</button>
+          <button class="btn btn-jog" id="btnJogPos">按住正转 ▶</button>
+        </div>
+      </div>
+
+      <!-- Continuous Low-Speed Slider + Presets -->
+      <div class="ctrl-box">
+        <div class="ctrl-top">
+          <span id="lblTargetTitle">目标转速 (RPM)</span>
+          <div class="num-wrap">
+            <input type="number" id="inpTarget" class="inp-num" value="30" step="5">
+            <span class="unit" id="lblTargetUnit">RPM</span>
+          </div>
+        </div>
+        <input type="range" id="sldTarget" class="slider" min="-150" max="150" step="5" value="30">
+        <div class="open-vq-row hidden" id="rowOpenVq">
+          <span>开环电压 Vq (V):</span>
+          <input type="number" id="inpOpenVq" class="inp-num" value="1.5" step="0.2" min="0.4" max="5.0">
+        </div>
+        <div class="chip-row" id="driveChips"></div>
+        <div class="btn-row">
+          <button class="btn btn-primary flex-1" id="btnDriveApply">下发目标并启动</button>
+          <button class="btn" id="btnDriveZero">目标归零</button>
+          <button class="btn btn-ok" data-cmd="START ALL">双路启动</button>
+        </div>
+      </div>
+    </article>
+
+    <!-- Live Dual-Axis Mini Oscilloscope -->
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">实时波形示波器 (15 Hz)</h2>
+          <p class="card-sub"><span class="m1-color">■ M1 实测</span> · <span class="m2-color">■ M2 实测</span> (虚线为目标)</p>
+        </div>
+        <div class="scope-tools">
+          <button class="btn btn-sm" id="btnScopePause">暂停</button>
+          <button class="btn btn-sm" id="btnScopeClear">清屏</button>
+        </div>
+      </div>
+      <div class="seg-group seg-sm" id="segScopeCh">
+        <button class="seg active" data-ch="rpm">转速 RPM</button>
+        <button class="seg" data-ch="iq">电流 Iq (A)</button>
+        <button class="seg" data-ch="pos">位置 (°)</button>
+        <button class="seg" data-ch="vq">电压 Vq (V)</button>
+      </div>
+      <div class="scope-wrap">
+        <canvas id="scopeCanvas"></canvas>
+      </div>
+    </article>
+
+  </section>
+
+  <!-- TAB 2: PARAMETER TUNING & SENSOR CONFIG -->
+  <section class="tab-page" id="page-tune">
+    <div class="sticky-subbar">
+      <div class="seg-group" id="segTuneAxis">
+        <button class="seg active" data-val="1">M1</button>
+        <button class="seg" data-val="2">M2</button>
+        <button class="seg" data-val="ALL">ALL</button>
+      </div>
+      <div class="btn-row-tight">
+        <button class="btn btn-sm" id="btnReadParams">↻ 读取</button>
+        <button class="btn btn-sm btn-ok" data-cmd="SAVE">💾 保存</button>
+      </div>
+    </div>
+    <div class="pill-bar mono" id="lblHardLim">硬件安全上限: Iq ≤ 2.00A · Vdq ≤ 12.0V · OCP ≤ 3500mA</div>
+
+    <article class="card">
+      <h2 class="card-title">1. 反馈源与电机模型 (需停机修改)</h2>
+      <div class="form-grid">
+        <label class="field span-2">
+          <span>反馈源 SENSOR</span>
+          <select id="tSensor">
+            <option value="AS5600">AS5600 (I2C 12-bit 磁编码器)</option>
+            <option value="SENSORLESS">SENSORLESS (无感 SMO + PLL 双向)</option>
+            <option value="SPI">SPI (14-bit MT6701 / AS5048A)</option>
+            <option value="ABZ">ABZ (32-bit 硬件伺服编码器 3.1)</option>
+          </select>
+        </label>
+        <label class="field"><span>极对数 PP</span><input type="number" id="tPp" min="1" max="64" step="1" value="7"></label>
+        <label class="field"><span>相电阻 Rs (Ω)</span><input type="number" id="tRs" step="0.05" value="7.80"></label>
+        <label class="field"><span>相电感 Ls (mH)</span><input type="number" id="tLs" step="0.05" value="4.25"></label>
+        <label class="field"><span>磁链 Flux (mWb)</span><input type="number" id="tFlux" step="0.1" value="5.50"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="btnApplySensor">切换反馈源</button>
+        <button class="btn" id="btnApplyMotor">应用电机模型</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">2. 20 kHz dq 电流环整定</h2>
+      <div class="form-grid">
+        <label class="field span-2">
+          <span>整定模式</span>
+          <select id="tCurMode">
+            <option value="IMC">IMC 带宽自动整定 (Kp=ωc·Ls, Ki=ωc·Rs)</option>
+            <option value="PI">手动显式 PI (Kp / Ki)</option>
+          </select>
+        </label>
+        <label class="field"><span>IMC 带宽 (Hz)</span><input type="number" id="tCurBw" step="10" value="250"></label>
+        <label class="field"><span>前馈解耦 FF</span>
+          <select id="tFf"><option value="1">开启 ON</option><option value="0">关闭 OFF</option></select>
+        </label>
+        <label class="field"><span>显式 Kp (V/A)</span><input type="number" id="tCurKp" step="0.01" value="6.6759"></label>
+        <label class="field"><span>显式 Ki (V/A·s)</span><input type="number" id="tCurKi" step="10" value="12252.2"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="btnApplyCur">应用电流环</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">3. 速度环 PI & 位置环 PD</h2>
+      <div class="form-grid">
+        <label class="field"><span>速度 Kp</span><input type="number" id="tSpdKp" step="0.001" value="0.008"></label>
+        <label class="field"><span>速度 Ki</span><input type="number" id="tSpdKi" step="0.05" value="0.65"></label>
+        <label class="field"><span>加速度 (RPM/s)</span><input type="number" id="tAccel" step="100" value="2500"></label>
+        <label class="field"><span>位置限速 (RPM)</span><input type="number" id="tPosMax" step="10" value="300"></label>
+        <label class="field"><span>位置 Kp (1/s)</span><input type="number" id="tPosKp" step="0.5" value="12.0"></label>
+        <label class="field"><span>位置 Kd (阻尼)</span><input type="number" id="tPosKd" step="0.01" value="0.0"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="btnApplySpd">应用速度环</button>
+        <button class="btn" id="btnApplyPos">应用位置环</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">4. 观测器与安全限幅</h2>
+      <div class="form-grid">
+        <label class="field"><span>观测器 PLL (Hz)</span><input type="number" id="tPllBw" step="5" value="120"></label>
+        <label class="field"><span>速度 LPF (Hz)</span><input type="number" id="tLpf" step="10" value="200"></label>
+        <label class="field"><span>延时补偿 (µs)</span><input type="number" id="tLag" step="10" value="250"></label>
+        <label class="field"><span>Iq 限幅 (A)</span><input type="number" id="tIlim" step="0.05" value="0.50"></label>
+        <label class="field"><span>电压限幅 (V)</span><input type="number" id="tVlim" step="0.5" value="10.0"></label>
+        <label class="field"><span>过流 OCP (mA)</span><input type="number" id="tOcp" step="100" value="1500"></label>
+        <label class="field"><span>ALIGN 电流 (A)</span><input type="number" id="tCalA" step="0.05" value="0.35"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="btnApplyObs">应用观测器</button>
+        <button class="btn btn-primary" id="btnApplyLim">应用安全限幅</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">5. 无感 SMO & 伺服 ABZ 配置</h2>
+      <div class="form-grid">
+        <label class="field"><span>SMO 增益 (V)</span><input type="number" id="tSmoG" step="0.5" value="6.0"></label>
+        <label class="field"><span>SMO 启动电流 (A)</span><input type="number" id="tSmoI" step="0.02" value="0.28"></label>
+        <label class="field"><span>SMO 切入 (RPM)</span><input type="number" id="tSmoRpm" step="20" value="280"></label>
+        <label class="field"><span>SMO PLL (Hz)</span><input type="number" id="tSmoPll" step="2" value="22"></label>
+        <label class="field span-2"><span>ABZ 4× CPR (CMFOC 3.1)</span><input type="number" id="tAbzCpr" step="1000" value="4000"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="btnApplySmo">应用 SMO</button>
+        <button class="btn" id="btnApplyAbz">应用 ABZ</button>
+        <button class="btn btn-warn" id="btnDefaults">恢复默认</button>
+      </div>
+    </article>
+  </section>
+
+  <!-- TAB 3: CALIBRATION & COMPENSATION -->
+  <section class="tab-page" id="page-cal">
+    <article class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">1. 编码器极性与零位校准 (ALIGN)</h2>
+          <p class="card-sub">电机将轻幅旋转正反电周期，请确认轴端无卡阻</p>
+        </div>
+        <button class="btn btn-sm" id="btnRefreshComp">↻ 刷新</button>
+      </div>
+      <div class="info-line m1-color mono" id="calM1Enc">M1: 等待 STATUS 读取...</div>
+      <div class="info-line m2-color mono" id="calM2Enc">M2: 等待 STATUS 读取...</div>
+      <div class="btn-row">
+        <button class="btn btn-primary" data-cmd="CAL 1">校准 M1</button>
+        <button class="btn btn-primary" data-cmd="CAL 2">校准 M2</button>
+        <button class="btn" data-cmd="CAL ALL">双路校准</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">2. 256-bin 双向 ILC 抗齿槽补偿</h2>
+      <div class="info-line m1-color mono" id="calM1Cog">M1 LUT: --</div>
+      <div class="info-line m2-color mono" id="calM2Cog">M2 LUT: --</div>
+      <div class="form-grid">
+        <label class="field"><span>M1 抗齿槽增益</span><input type="number" id="cCogG1" min="0" max="1.5" step="0.1" value="1.0"></label>
+        <label class="field"><span>M2 抗齿槽增益</span><input type="number" id="cCogG2" min="0" max="1.5" step="0.1" value="1.0"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" data-cmd="COGCAL 1">标定 M1</button>
+        <button class="btn btn-primary" data-cmd="COGCAL 2">标定 M2</button>
+        <button class="btn" id="btnApplyCogGain">应用增益</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">3. 摩擦前馈与逆变器死区补偿</h2>
+      <div class="info-line m1-color mono" id="calM1Fd">M1: --</div>
+      <div class="info-line m2-color mono" id="calM2Fd">M2: --</div>
+      <div class="btn-row">
+        <button class="btn" id="btnFricM1">M1 摩擦开关</button>
+        <button class="btn" id="btnFricM2">M2 摩擦开关</button>
+        <button class="btn" id="btnDtM1">M1 死区开关</button>
+        <button class="btn" id="btnDtM2">M2 死区开关</button>
+      </div>
+      <div class="btn-row">
+        <button class="btn" data-cmd="FRICCAL 1">辨识摩擦 M1</button>
+        <button class="btn" data-cmd="FRICCAL 2">辨识摩擦 M2</button>
+        <button class="btn" data-cmd="DTCAL 1">辨识死区 M1</button>
+        <button class="btn" data-cmd="DTCAL 2">辨识死区 M2</button>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2 class="card-title">4. 片上 Flash 持久化 (Bank 1)</h2>
+      <p class="card-sub">完成校准与调参后请点击保存，断电重启自动恢复。</p>
+      <div class="btn-row">
+        <button class="btn btn-ok flex-1" data-cmd="SAVE">💾 保存全部到 Flash</button>
+        <button class="btn" id="btnLoadFlash">读取 LOAD</button>
+        <button class="btn btn-danger" id="btnEraseFlash">擦除</button>
+      </div>
+    </article>
+  </section>
+
+  <!-- TAB 4: CLI CONSOLE & SYSTEM INFO -->
+  <section class="tab-page" id="page-cli">
+    <article class="card">
+      <h2 class="card-title">无线调试器与板卡信息</h2>
+      <div class="kv-list mono">
+        <div><span>Wi-Fi 热点</span><b id="sysSsid">--</b></div>
+        <div><span>本地地址</span><b id="sysIp">192.168.4.1</b></div>
+        <div><span>串口通道</span><b id="sysUart">UART2 RX16/TX17 1.5M</b></div>
+        <div><span>CMFOC 版本</span><b id="sysVer">--</b></div>
+        <div><span>板卡信息</span><b id="sysBoard">--</b></div>
+      </div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2 class="card-title">ASCII 协议终端</h2>
+        <button class="btn btn-sm" id="btnClearLog">清空</button>
+      </div>
+      <div class="chip-row">
+        <button class="chip" data-cmd="PING">PING</button>
+        <button class="chip" data-cmd="STATUS">STATUS</button>
+        <button class="chip" data-cmd="BOARD">BOARD</button>
+        <button class="chip" data-cmd="VERSION">VERSION</button>
+        <button class="chip" data-cmd="PARAMS ALL">PARAMS ALL</button>
+        <button class="chip" data-cmd="COMP ALL">COMP ALL</button>
+        <button class="chip" data-cmd="ENCDIAG">ENCDIAG</button>
+        <button class="chip" data-cmd="CAN SHOW">CAN SHOW</button>
+      </div>
+      <div class="log-box mono" id="cliLog"></div>
+      <form class="cli-form" id="cliForm">
+        <input type="text" id="cliInput" placeholder="输入 CMFOC 指令，如 RPM 1 60" autocomplete="off" autocapitalize="characters">
+        <button type="submit" class="btn btn-primary">发送</button>
+      </form>
+    </article>
+  </section>
+
+</main>
+
+<!-- ALWAYS-ACCESSIBLE SAFETY DOCK + TAB BAR -->
+<div class="bottom-dock">
+  <div class="estop-bar">
+    <button class="btn-estop" id="btnEstop">■ 急停 STOP ALL</button>
+    <button class="btn-fs" id="btnFailsafe" title="手机断连超过 2 秒自动发送 STOP ALL">断连自停 ON</button>
+  </div>
+  <nav class="tab-bar">
+    <button class="tab-btn active" data-tab="drive">监控试车</button>
+    <button class="tab-btn" data-tab="tune">调参配置</button>
+    <button class="tab-btn" data-tab="cal">校准补偿</button>
+    <button class="tab-btn" data-tab="cli">终端诊断</button>
+  </nav>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

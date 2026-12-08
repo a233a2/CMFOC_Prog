@@ -27,3 +27,10 @@ logs/*.csv
 *.log
 .DS_Store
 Thumbs.db
+
+# ESP32 Wireless Companion (PlatformIO / ESP-IDF build outputs)
+esp32_wireless/.pio/
+esp32_wireless/build/
+esp32_wireless/sdkconfig
+esp32_wireless/sdkconfig.*
+!esp32_wireless/sdkconfig.defaults
