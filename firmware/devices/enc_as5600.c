@@ -40,8 +40,8 @@ static inline uint32_t us_to_cycles(uint32_t us)
 
 static void hold_5us(void)
 {
-    const uint32_t start = DWT->CYCCNT;
-    while ((uint32_t)(DWT->CYCCNT - start) < us_to_cycles(5U)) { __NOP(); }
+    const uint32_t start = bsp_dwt_cycles();
+    while ((uint32_t)(bsp_dwt_cycles() - start) < us_to_cycles(5U)) { __NOP(); }
 }
 
 static void configure_bus(const i2c_hw_t *b)
@@ -92,14 +92,14 @@ static bool wait_stat0(uint32_t i2c, uint32_t mask, uint32_t start, uint32_t bud
         const uint32_t s = I2C_STAT0(i2c);
         if ((s & I2C_ERR_FLAGS) != 0U) { return false; }
         if ((s & mask) == mask)        { return true; }
-    } while ((uint32_t)(DWT->CYCCNT - start) < budget);
+    } while ((uint32_t)(bsp_dwt_cycles() - start) < budget);
     return false;
 }
 
 static bool wait_idle(uint32_t i2c, uint32_t start, uint32_t budget)
 {
     while ((I2C_STAT1(i2c) & I2C_STAT1_I2CBSY) != 0U) {
-        if ((uint32_t)(DWT->CYCCNT - start) >= budget) { return false; }
+        if ((uint32_t)(bsp_dwt_cycles() - start) >= budget) { return false; }
     }
     return true;
 }
@@ -121,7 +121,7 @@ static void clear_addsend(uint32_t i2c)
 static bool write_regs(unsigned idx, uint8_t reg, const uint8_t *data, unsigned n)
 {
     const uint32_t i2c = g_hw[idx].i2c;
-    const uint32_t start = DWT->CYCCNT;
+    const uint32_t start = bsp_dwt_cycles();
     const uint32_t budget = us_to_cycles(2000U);
     if (!wait_idle(i2c, start, budget)) { return false; }
     I2C_CTL0(i2c) = (I2C_CTL0(i2c) & ~I2C_CTL0_POAP) | I2C_CTL0_ACKEN;
@@ -140,7 +140,7 @@ static bool write_regs(unsigned idx, uint8_t reg, const uint8_t *data, unsigned 
 static bool read_reg(unsigned idx, uint8_t reg, uint8_t *value)
 {
     const uint32_t i2c = g_hw[idx].i2c;
-    const uint32_t start = DWT->CYCCNT;
+    const uint32_t start = bsp_dwt_cycles();
     const uint32_t budget = us_to_cycles(2000U);
     if (!wait_idle(i2c, start, budget)) { return false; }
     I2C_CTL0(i2c) = (I2C_CTL0(i2c) & ~I2C_CTL0_POAP) | I2C_CTL0_ACKEN;
@@ -193,7 +193,7 @@ unsigned enc_as5600_scan_bus(unsigned idx, uint8_t *idle_pins, uint8_t *addrs, u
     unsigned count = 0U;
     for (uint8_t a = 0x08U; a <= 0x77U; ++a) {
         const uint32_t i2c = b->i2c;
-        const uint32_t start = DWT->CYCCNT;
+        const uint32_t start = bsp_dwt_cycles();
         const uint32_t budget = us_to_cycles(1000U);
         if (!wait_idle(i2c, start, budget)) { restart_bus(idx); continue; }
         I2C_CTL0(i2c) = (I2C_CTL0(i2c) & ~I2C_CTL0_POAP) | I2C_CTL0_ACKEN;
@@ -240,7 +240,7 @@ enum { RS_WSTART, RS_WADDR, RS_WREG, RS_RSTART, RS_RADDR, RS_DATA, RS_DONE, RS_E
 void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
 {
     uint8_t st[2];
-    const uint32_t start  = DWT->CYCCNT;
+    const uint32_t start  = bsp_dwt_cycles();
     const uint32_t budget = us_to_cycles(600U);
 
     for (unsigned k = 0U; k < 2U; ++k) {
@@ -322,7 +322,7 @@ void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
             }
         }
         if (busy == 0U) { break; }
-        if ((uint32_t)(DWT->CYCCNT - start) >= budget) {
+        if ((uint32_t)(bsp_dwt_cycles() - start) >= budget) {
             for (unsigned k = 0U; k < 2U; ++k) {
                 if (st[k] != RS_DONE) { st[k] = RS_ERR; }
             }

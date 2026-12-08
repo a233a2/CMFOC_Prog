@@ -177,9 +177,9 @@ void bsp_pwm_start_interleaved(void)
     /* Start TIMER0 and TIMER7 180 deg (25 us) apart so M1/M2 ISRs never collide */
     __disable_irq();
     TIMER_CTL0(TIMER0) |= TIMER_CTL0_CEN;
-    const uint32_t t0 = DWT->CYCCNT;
+    const uint32_t t0 = bsp_dwt_cycles();
     while (TIMER_CNT(TIMER0) < (BSP_PWM_TOP - 20U)) {
-        if ((uint32_t)(DWT->CYCCNT - t0) > (BSP_CORE_HZ / 10000U)) {
+        if ((uint32_t)(bsp_dwt_cycles() - t0) > (BSP_CORE_HZ / 10000U)) {
             break;
         }
     }
@@ -197,9 +197,9 @@ void bsp_pwm_adc_suspend_for_nvm(void)
 void bsp_pwm_adc_resume_after_nvm(void)
 {
     /* Wait for TIMER0 near valley (away from peak ADC trigger) before clearing flags */
-    const uint32_t t0 = DWT->CYCCNT;
+    const uint32_t t0 = bsp_dwt_cycles();
     while ((TIMER_CNT(TIMER0) > 600U) &&
-           ((uint32_t)(DWT->CYCCNT - t0) < (BSP_CORE_HZ / 5000U))) {
+           ((uint32_t)(bsp_dwt_cycles() - t0) < (BSP_CORE_HZ / 5000U))) {
         __NOP();
     }
     /* Discard stale flags accumulated during Flash stall and reset interval epoch */

@@ -1793,8 +1793,8 @@ int main(void)
     g_board.reset_flags = reset_flags;
 
     bsp_pwm_adc_init(on_adc_axis_20k);
-    enc_as5600_init();
     bsp_uart_init(BSP_UART_DEFAULT_BAUD);
+    enc_as5600_init();
 
     {
         const can_proto_cb_t cb = {

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "cmfoc_proto.h"
+#include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_event.h"
 #include "esp_idf_version.h"
@@ -70,7 +71,39 @@ static void print_health_line(void)
     }
 }
 
-/* Optional PC developer console on UART0 (CP2102): INFO / STOP / SYNC / CM <cmd> */
+static void scan_safe_gpios(void)
+{
+    static const int pins[] = {
+        4, 5, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33, 34, 35
+    };
+    ESP_LOGI(TAG, "=== ESP32 GPIO LEVEL SCAN (pd=1 => externally driven HIGH, e.g. peer TX) ===");
+    for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
+        int p = pins[i];
+        if (p == CMFOC_UART_RX_GPIO || p == CMFOC_UART_TX_GPIO) {
+            continue;
+        }
+        gpio_reset_pin(p);
+        gpio_set_direction(p, GPIO_MODE_INPUT);
+        if (p < 34) {
+            gpio_set_pull_mode(p, GPIO_PULLDOWN_ONLY);
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+        int pd = gpio_get_level(p);
+        int pu = pd;
+        if (p < 34) {
+            gpio_set_pull_mode(p, GPIO_PULLUP_ONLY);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            pu = gpio_get_level(p);
+            gpio_set_pull_mode(p, GPIO_FLOATING);
+        }
+        if (pd == 1 || pu == 0) {
+            ESP_LOGW(TAG, "  GPIO%02d: pd=%d pu=%d  <-- ACTIVE SIGNAL / LOAD DETECTED", p, pd, pu);
+        }
+    }
+    ESP_LOGI(TAG, "=== GPIO SCAN DONE (silent pins were floating: pd=0, pu=1) ===");
+}
+
+/* Optional PC developer console on UART0 (CP2102): INFO / STOP / SYNC / SCAN / CM <cmd> */
 static void uart0_dev_console_task(void *arg)
 {
     (void)arg;
@@ -105,10 +138,12 @@ static void uart0_dev_console_task(void *arg)
                 cmfoc_get_telem_state(&st);
                 cmfoc_proto_set_pin_swap(!st.pins_swapped);
                 cmfoc_send_cmd("PING");
+            } else if (strcmp(line, "SCAN") == 0 || strcmp(line, "scan") == 0) {
+                scan_safe_gpios();
             } else if (strncmp(line, "CM ", 3) == 0 || strncmp(line, "cm ", 3) == 0) {
                 cmfoc_send_cmd(line + 3);
             } else {
-                ESP_LOGI(TAG, "Dev console commands: INFO | SYNC | SWAP | STOP | CM <cmfoc_cli_cmd>");
+                ESP_LOGI(TAG, "Dev console commands: INFO | SYNC | SWAP | SCAN | STOP | CM <cmfoc_cli_cmd>");
             }
         } else if (ch >= 0x20U && ch <= 0x7EU && len + 1U < sizeof(line)) {
             line[len++] = (char)ch;

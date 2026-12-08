@@ -64,17 +64,17 @@ bool bsp_board_clock_and_timers_init(uint32_t *reset_flags_out)
     }
     NVIC_SetPriority(SysTick_IRQn, 15U);
 
-    /* Enable DWT cycle counter for sub-microsecond profiling & I2C delays */
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0U;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    /* NOTE: Do NOT rely on CoreDebug/DWT->CYCCNT on GD32F527 (Cortex-M33):
+     * DWT sits in the debug power domain and stays frozen at 0 on cold boot
+     * when no SWD/DAPLink probe is attached. Use pure APB TIMER1 (3.0) or
+     * core SysTick (3.1) instead. */
 
     /* TIMERx clock = APBx * 2 -> TIMER0/7 = 120 MHz, TIMER1/4 = 60 MHz */
     rcu_timer_clock_prescaler_config(RCU_TIMER_PSC_MUL2);
 
 #if !defined(CMFOC_HW_REV_31)
-    /* CMFOC 3.0: TIMER1 is a 32-bit free-running 60 MHz timebase for 2 kHz loop & ISR interval check.
-     * On CMFOC 3.1, TIMER1 is reserved for M1 32-bit ABZ encoder and DWT->CYCCNT provides the timebase. */
+    /* CMFOC 3.0: TIMER1 is a 32-bit free-running 60 MHz hardware timer for 2 kHz loop,
+     * ISR interval check, I2C microsecond delays, and sub-microsecond profiling. */
     rcu_periph_clock_enable(RCU_TIMER1);
     timer_deinit(TIMER1);
     timer_parameter_struct tb = {
@@ -150,15 +150,41 @@ void bsp_delay_ms(uint32_t ms)
     }
 }
 
+#if defined(CMFOC_HW_REV_31)
+static uint32_t bsp_systick_cycles(void)
+{
+    const uint32_t ticks_per_ms = BSP_CORE_HZ / 1000U;
+    uint32_t ms1, val, ms2;
+    do {
+        ms1 = g_systick_ms;
+        val = SysTick->VAL;
+        ms2 = g_systick_ms;
+        if ((ms1 == ms2) &&
+            ((SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) != 0U) &&
+            (val > (ticks_per_ms / 2U))) {
+            ++ms1;
+            break;
+        }
+    } while (ms1 != ms2);
+    return (uint32_t)((uint64_t)ms1 * (uint64_t)ticks_per_ms + ((ticks_per_ms - 1U) - val));
+}
+#endif
+
 uint32_t bsp_dwt_cycles(void)
 {
-    return DWT->CYCCNT;
+#if defined(CMFOC_HW_REV_31)
+    return bsp_systick_cycles();
+#else
+    /* TIMER1 runs at 60 MHz (BSP_CORE_HZ / 2); shifting left by 1 yields an exact
+     * 120 MHz-equivalent 32-bit wrapping cycle counter with zero SWD/DWT dependency. */
+    return (uint32_t)(TIMER_CNT(TIMER1) << 1U);
+#endif
 }
 
 uint32_t bsp_timer1_ticks(void)
 {
 #if defined(CMFOC_HW_REV_31)
-    return DWT->CYCCNT;
+    return bsp_systick_cycles();
 #else
     return TIMER_CNT(TIMER1);
 #endif

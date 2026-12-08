@@ -18,8 +18,8 @@
 #define BSP_APB1_HZ             (BSP_CORE_HZ / 4U)     /* 30 MHz */
 #if defined(CMFOC_HW_REV_31)
 /* CMFOC 3.1 allocates TIMER1 to M1 ABZ (PA15/PB3) and TIMER4 to M2 ABZ (PA0/PA1),
- * so the 32-bit free-running timebase uses DWT->CYCCNT @ 120 MHz. */
-#define BSP_TIMEBASE_HZ         BSP_CORE_HZ            /* 120 MHz DWT */
+ * so the 32-bit free-running timebase uses lock-free 120 MHz SysTick (zero SWD/DWT dependency). */
+#define BSP_TIMEBASE_HZ         BSP_CORE_HZ            /* 120 MHz SysTick */
 #define BSP_ISR_INTERVAL_NOM    (BSP_TIMEBASE_HZ / BSP_PWM_HZ) /* 6000 */
 #define BSP_ISR_INTERVAL_TOL    500U
 #else
