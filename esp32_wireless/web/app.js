@@ -74,16 +74,17 @@
     return false;
   }
 
+  let httpQueue = Promise.resolve();
   function sendCmd(cmd) {
     const clean = String(cmd || '').trim();
     if (!clean) return;
     appendLog('TX> ' + clean, 'log-tx');
     if (!sendWs({ type: 'cmd', cmd: clean })) {
-      fetch('/api/cmd', {
+      httpQueue = httpQueue.then(() => fetch('/api/cmd', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cmd: clean }),
-      }).catch(() => {});
+      }).catch(() => {}));
     }
   }
 
@@ -108,6 +109,7 @@
       state.wsReady = true;
       setPill('pillWs', 'WS 在线', 'ok');
       clearTimeout(state.reconnectTimer);
+      sendWs({ type: 'hello' });
     };
 
     ws.onclose = () => {
@@ -495,8 +497,26 @@
     });
   }
 
-  function applyDriveCommand(forceStart) {
-    const ax = state.driveAxis;
+  function buildDriveBatch(ax, mode, val, forceStart) {
+    const cmds = [`MODE ${ax} ${mode}`];
+    if (mode === 'SPEED') {
+      cmds.push(`RPM ${ax} ${val.toFixed(1)}`);
+    } else if (mode === 'TORQUE') {
+      cmds.push(`IQ ${ax} ${val.toFixed(3)}`);
+    } else if (mode === 'POS') {
+      cmds.push(`POS ${ax} ${val.toFixed(1)}`);
+    } else if (mode === 'OPEN') {
+      const vq = Math.max(0.4, Math.min(5.0, Number($('inpOpenVq').value) || 1.5));
+      cmds.push(`OPEN ${ax} ${vq.toFixed(2)} ${val.toFixed(1)}`);
+    }
+    if (forceStart) {
+      cmds.push(`START ${ax}`);
+    }
+    return cmds.join(';');
+  }
+
+  function applyDriveCommand(forceStart, axisOverride) {
+    const ax = axisOverride || state.driveAxis;
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
     const lim = state.highRange ? c.high : c.low;
@@ -506,21 +526,41 @@
     $('inpTarget').value = String(val);
     $('sldTarget').value = String(val);
 
-    sendCmd(`MODE ${ax} ${mode}`);
-    if (mode === 'SPEED') {
-      sendCmd(`RPM ${ax} ${val.toFixed(1)}`);
-    } else if (mode === 'TORQUE') {
-      sendCmd(`IQ ${ax} ${val.toFixed(3)}`);
-    } else if (mode === 'POS') {
-      sendCmd(`POS ${ax} ${val.toFixed(1)}`);
-    } else if (mode === 'OPEN') {
-      const vq = Math.max(0.4, Math.min(5.0, Number($('inpOpenVq').value) || 1.5));
-      sendCmd(`OPEN ${ax} ${vq.toFixed(2)} ${val.toFixed(1)}`);
+    sendCmd(buildDriveBatch(ax, mode, val, forceStart));
+    if (forceStart) {
+      showToast(`已启动 ${ax === 'ALL' ? '双路' : 'M' + ax}: ${mode} ${val} ${c.unit}`);
+    }
+  }
+
+  function smartStartAxis(ax) {
+    // If the axis currently has a zero speed/torque ref (e.g. right after boot),
+    // automatically apply the safe low-speed test-drive target so the motor spins immediately.
+    const mode = state.driveMode;
+    const c = DRIVE_CFG[mode];
+    const lim = state.highRange ? c.high : c.low;
+    let val = Number($('inpTarget').value);
+    if (!Number.isFinite(val)) val = 0;
+    val = Math.max(-lim, Math.min(lim, val));
+
+    let refIsZero = true;
+    if (state.telem && state.telem.ax) {
+      if (ax === '1') refIsZero = (state.telem.ax[0].rpmr === 0 && state.telem.ax[0].iqr === 0);
+      else if (ax === '2') refIsZero = (state.telem.ax[1].rpmr === 0 && state.telem.ax[1].iqr === 0);
+      else refIsZero = (state.telem.ax[0].rpmr === 0 && state.telem.ax[1].rpmr === 0);
     }
 
-    if (forceStart) {
-      sendCmd(`START ${ax}`);
+    if (refIsZero && Math.abs(val) > 0) {
+      sendCmd(buildDriveBatch(ax, mode, val, true));
       showToast(`已启动 ${ax === 'ALL' ? '双路' : 'M' + ax}: ${mode} ${val} ${c.unit}`);
+    } else if (refIsZero) {
+      const defRpm = 30;
+      $('inpTarget').value = String(defRpm);
+      $('sldTarget').value = String(defRpm);
+      sendCmd(buildDriveBatch(ax, 'SPEED', defRpm, true));
+      showToast(`已启动 ${ax === 'ALL' ? '双路' : 'M' + ax}: SPEED +${defRpm} RPM`);
+    } else {
+      sendCmd(`START ${ax}`);
+      showToast(`已启动 ${ax === 'ALL' ? '双路' : 'M' + ax}`);
     }
   }
 
@@ -536,21 +576,15 @@
     btn.classList.add('holding');
 
     if (mode === 'POS') {
-      // Relative jog in speed mode for safety when holding jog
-      sendCmd(`MODE ${ax} SPEED`);
-      sendCmd(`RPM ${ax} ${(sign * 35).toFixed(1)}`);
+      sendCmd(`MODE ${ax} SPEED;RPM ${ax} ${(sign * 35).toFixed(1)};START ${ax}`);
     } else if (mode === 'OPEN') {
       const vq = Math.max(0.4, Math.min(4.0, Number($('inpOpenVq').value) || 1.5));
-      sendCmd(`MODE ${ax} OPEN`);
-      sendCmd(`OPEN ${ax} ${vq.toFixed(2)} ${val.toFixed(1)}`);
+      sendCmd(`MODE ${ax} OPEN;OPEN ${ax} ${vq.toFixed(2)} ${val.toFixed(1)};START ${ax}`);
     } else if (mode === 'TORQUE') {
-      sendCmd(`MODE ${ax} TORQUE`);
-      sendCmd(`IQ ${ax} ${val.toFixed(3)}`);
+      sendCmd(`MODE ${ax} TORQUE;IQ ${ax} ${val.toFixed(3)};START ${ax}`);
     } else {
-      sendCmd(`MODE ${ax} SPEED`);
-      sendCmd(`RPM ${ax} ${val.toFixed(1)}`);
+      sendCmd(`MODE ${ax} SPEED;RPM ${ax} ${val.toFixed(1)};START ${ax}`);
     }
-    sendCmd(`START ${ax}`);
   }
 
   function stopJog() {
@@ -623,6 +657,9 @@
     $('inpTarget').onchange = () => {
       $('sldTarget').value = $('inpTarget').value;
     };
+    $('btnStart1').onclick = () => smartStartAxis('1');
+    $('btnStart2').onclick = () => smartStartAxis('2');
+    $('btnStartAll').onclick = () => smartStartAxis('ALL');
     $('btnDriveApply').onclick = () => applyDriveCommand(true);
     $('btnDriveZero').onclick = () => {
       $('inpTarget').value = '0';
@@ -630,19 +667,29 @@
       applyDriveCommand(false);
     };
 
-    // Hold-to-jog pointer handlers (works cleanly on iOS/Android touch & desktop mouse)
+    // Hold-to-jog touch + mouse handlers (immune to mobile long-press/scroll pointercancel)
     const bindJog = (btn, sign) => {
-      btn.addEventListener('pointerdown', (e) => {
+      btn.addEventListener('contextmenu', (e) => e.preventDefault());
+      btn.addEventListener('touchstart', (e) => {
         e.preventDefault();
-        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        startJog(sign, btn);
+      }, { passive: false });
+      btn.addEventListener('touchend', (e) => {
+        e.preventDefault();
+        stopJog();
+      }, { passive: false });
+      btn.addEventListener('touchcancel', () => stopJog());
+      btn.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
         startJog(sign, btn);
       });
-      ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((ev) => {
-        btn.addEventListener(ev, () => stopJog());
-      });
+      btn.addEventListener('mouseup', () => stopJog());
+      btn.addEventListener('mouseleave', () => stopJog());
     };
     bindJog($('btnJogNeg'), -1);
     bindJog($('btnJogPos'), +1);
+    window.addEventListener('mouseup', stopJog);
     window.addEventListener('blur', stopJog);
     document.addEventListener('visibilitychange', () => { if (document.hidden) stopJog(); });
 

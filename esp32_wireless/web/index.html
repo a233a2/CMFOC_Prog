@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#0B0F17">
 <title>CM-FOC 3 无线调试上位机</title>
-<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/app.css?v=2">
 </head>
 <body>
 
@@ -61,7 +61,7 @@
           </div>
         </div>
         <div class="ax-actions">
-          <button class="btn btn-ok" data-cmd="START 1">启动</button>
+          <button class="btn btn-ok" id="btnStart1">启动</button>
           <button class="btn btn-warn" data-cmd="STOP 1">停止</button>
           <button class="btn" data-cmd="ZERO 1">归零</button>
           <button class="btn" data-cmd="CLEAR 1">清错</button>
@@ -89,7 +89,7 @@
           </div>
         </div>
         <div class="ax-actions">
-          <button class="btn btn-ok" data-cmd="START 2">启动</button>
+          <button class="btn btn-ok" id="btnStart2">启动</button>
           <button class="btn btn-warn" data-cmd="STOP 2">停止</button>
           <button class="btn" data-cmd="ZERO 2">归零</button>
           <button class="btn" data-cmd="CLEAR 2">清错</button>
@@ -157,7 +157,7 @@
         <div class="btn-row">
           <button class="btn btn-primary flex-1" id="btnDriveApply">下发目标并启动</button>
           <button class="btn" id="btnDriveZero">目标归零</button>
-          <button class="btn btn-ok" data-cmd="START ALL">双路启动</button>
+          <button class="btn btn-ok" id="btnStartAll">双路启动</button>
         </div>
       </div>
     </article>
@@ -413,6 +413,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/app.js"></script>
+<script src="/app.js?v=2"></script>
 </body>
 </html>

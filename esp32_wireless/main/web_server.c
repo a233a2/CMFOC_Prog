@@ -187,10 +187,39 @@ static esp_err_t index_get_handler(httpd_req_t *req)
                            (ssize_t)(index_html_end - index_html_start));
 }
 
+static esp_err_t send_cmd_batch(const char *cmd_str)
+{
+    if (cmd_str == NULL || cmd_str[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char copy[256];
+    strncpy(copy, cmd_str, sizeof(copy) - 1U);
+    copy[sizeof(copy) - 1U] = '\0';
+
+    esp_err_t last_err = ESP_OK;
+    char *saveptr = NULL;
+    char *tok = strtok_r(copy, ";\r\n", &saveptr);
+    int idx = 0;
+    while (tok != NULL) {
+        while (*tok == ' ' || *tok == '\t') {
+            ++tok;
+        }
+        if (*tok != '\0') {
+            if (idx > 0) {
+                vTaskDelay(pdMS_TO_TICKS(8));
+            }
+            last_err = cmfoc_send_cmd(tok);
+            idx++;
+        }
+        tok = strtok_r(NULL, ";\r\n", &saveptr);
+    }
+    return (idx > 0) ? last_err : ESP_ERR_INVALID_ARG;
+}
+
 static esp_err_t css_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/css; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, (const char *)app_css_start,
                            (ssize_t)(app_css_end - app_css_start));
 }
@@ -198,7 +227,7 @@ static esp_err_t css_get_handler(httpd_req_t *req)
 static esp_err_t js_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/javascript; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, (const char *)app_js_start,
                            (ssize_t)(app_js_end - app_js_start));
 }
@@ -273,7 +302,7 @@ static esp_err_t api_cmd_handler(httpd_req_t *req)
         strncpy(cmd, body, sizeof(cmd) - 1U);
         cmd[sizeof(cmd) - 1U] = '\0';
     }
-    esp_err_t err = cmfoc_send_cmd(cmd);
+    esp_err_t err = send_cmd_batch(cmd);
     httpd_resp_set_type(req, "application/json");
     if (err != ESP_OK) {
         return httpd_resp_sendstr(req, "{\"ok\":false}");
@@ -335,8 +364,18 @@ static esp_err_t ws_handler(httpd_req_t *req)
             cmfoc_emergency_stop("ws_stop");
         } else if (strcmp(msg_type, "cmd") == 0) {
             if (extract_json_string(payload, "cmd", cmd_str, sizeof(cmd_str))) {
-                cmfoc_send_cmd(cmd_str);
+                send_cmd_batch(cmd_str);
             }
+        } else if (strcmp(msg_type, "hello") == 0) {
+            int fd = httpd_req_to_sockfd(req);
+            int ws_n = count_ws_clients_excluding(-1);
+            if (ws_n < 1) {
+                ws_n = 1;
+            }
+            s_ws_count = ws_n;
+            cmfoc_notify_ws_clients(ws_n);
+            ESP_LOGI(TAG, "WS client ready (fd=%d, total=%d)", fd, ws_n);
+            httpd_queue_work(s_server, ws_send_hello_work, (void *)(intptr_t)fd);
         } else if (strcmp(msg_type, "sync") == 0) {
             cmfoc_request_sync();
         } else if (strcmp(msg_type, "failsafe") == 0) {
@@ -353,7 +392,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
             httpd_ws_send_frame(req, &rframe);
         }
     } else if (payload[0] != '{') {
-        cmfoc_send_cmd(payload);
+        send_cmd_batch(payload);
     }
 
     return ESP_OK;

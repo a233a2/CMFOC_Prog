@@ -214,7 +214,7 @@ html, body {
 .btn-jog {
   background: #142B3E; border: 1px solid #0284C7; color: #BAE6FD;
   padding: 13px 8px; font-size: 14px; font-weight: 700;
-  touch-action: none; -webkit-user-select: none; user-select: none;
+  touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
 }
 .btn-jog.holding {
   background: #0284C7; color: #FFFFFF; box-shadow: 0 0 14px rgba(56,189,248,0.55);
