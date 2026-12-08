@@ -79,19 +79,33 @@
     const clean = String(cmd || '').trim();
     if (!clean) return;
     appendLog('TX> ' + clean, 'log-tx');
-    if (!sendWs({ type: 'cmd', cmd: clean })) {
-      httpQueue = httpQueue.then(() => fetch('/api/cmd', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cmd: clean }),
-      }).catch(() => {}));
-    }
+    /* Always use serialized HTTP POST for control commands (guaranteed ACK & order
+       across all mobile browsers and captive portal WebViews); /ws streams 15 Hz telemetry. */
+    httpQueue = httpQueue.then(() => fetch('/api/cmd', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cmd: clean }),
+      cache: 'no-store',
+    }).then((r) => {
+      if (!r.ok) showToast('指令发送失败: HTTP ' + r.status);
+    }).catch(() => {
+      showToast('指令发送超时，请检查 Wi-Fi 连接');
+    }));
+  }
+
+  function loadInitialStatus() {
+    fetch('/api/status', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d && d.hello) onHello(d.hello);
+        if (d && d.telem) onTelem(d.telem);
+      })
+      .catch(() => {});
   }
 
   function emergencyStop() {
     appendLog('TX> STOP ALL [E-STOP]', 'log-err');
-    sendWs({ type: 'stop' });
-    fetch('/api/stop', { method: 'POST' }).catch(() => {});
+    fetch('/api/stop', { method: 'POST', cache: 'no-store' }).catch(() => {});
     showToast('已触发全局急停 STOP ALL');
   }
 
@@ -109,7 +123,7 @@
       state.wsReady = true;
       setPill('pillWs', 'WS 在线', 'ok');
       clearTimeout(state.reconnectTimer);
-      sendWs({ type: 'hello' });
+      loadInitialStatus();
     };
 
     ws.onclose = () => {
@@ -631,14 +645,20 @@
     });
 
     $('btnSync').onclick = () => {
-      sendWs({ type: 'sync' });
+      sendCmd('VERSION;BOARD;STATUS;PARAMS ALL;COMP ALL');
+      setTimeout(loadInitialStatus, 300);
       showToast('正在同步板卡状态与参数...');
     };
     $('btnEstop').onclick = emergencyStop;
     $('btnFailsafe').onclick = () => {
       const next = !state.failsafeOn;
       updateFailsafeBtn(next);
-      sendWs({ type: 'failsafe', en: next ? 1 : 0 });
+      fetch('/api/failsafe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ en: next ? 1 : 0 }),
+        cache: 'no-store',
+      }).catch(() => {});
       showToast(next ? '断连 2s 自动急停已开启' : '断连自动急停已关闭');
     };
 
@@ -795,5 +815,6 @@
 
   refreshDriveUi();
   initEvents();
+  loadInitialStatus();
   connectWs();
 })();

@@ -302,12 +302,35 @@ static esp_err_t api_cmd_handler(httpd_req_t *req)
         strncpy(cmd, body, sizeof(cmd) - 1U);
         cmd[sizeof(cmd) - 1U] = '\0';
     }
+    ESP_LOGI(TAG, "API CMD: %s", cmd);
     esp_err_t err = send_cmd_batch(cmd);
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (err != ESP_OK) {
         return httpd_resp_sendstr(req, "{\"ok\":false}");
     }
     return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+static esp_err_t api_failsafe_handler(httpd_req_t *req)
+{
+    char body[64];
+    int total = req->content_len;
+    if (total <= 0 || total >= (int)sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+    int r = httpd_req_recv(req, body, (size_t)total);
+    if (r <= 0) {
+        return ESP_FAIL;
+    }
+    body[r] = '\0';
+    bool en = (strstr(body, "0") == NULL && strstr(body, "false") == NULL);
+    cmfoc_set_failsafe_auto_stop(en);
+    ESP_LOGI(TAG, "API failsafe auto-stop set to %s", en ? "ON" : "OFF");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, en ? "{\"ok\":true,\"fs\":1}" : "{\"ok\":true,\"fs\":0}");
 }
 
 /* ----------------------------- WebSocket Handler ---------------------------- */
@@ -347,6 +370,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
         return ret;
     }
     payload[ws_pkt.len] = '\0';
+    ESP_LOGI(TAG, "WS RX (%u B): %s", (unsigned)ws_pkt.len, payload);
 
     if (ws_pkt.type == HTTPD_WS_TYPE_CLOSE) {
         int fd = httpd_req_to_sockfd(req);
@@ -436,7 +460,7 @@ static void telem_push_task(void *arg)
 esp_err_t web_server_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 20;
     config.max_open_sockets = 7;
     config.lru_purge_enable = true;
     config.stack_size = 8192;
@@ -457,6 +481,7 @@ esp_err_t web_server_start(void)
         { .uri = "/api/status",          .method = HTTP_GET,  .handler = api_status_handler },
         { .uri = "/api/stop",            .method = HTTP_POST, .handler = api_stop_handler },
         { .uri = "/api/cmd",             .method = HTTP_POST, .handler = api_cmd_handler },
+        { .uri = "/api/failsafe",        .method = HTTP_POST, .handler = api_failsafe_handler },
         /* Captive portal probe endpoints (Android / iOS / Windows) */
         { .uri = "/generate_204",        .method = HTTP_GET,  .handler = captive_redirect_handler },
         { .uri = "/gen_204",             .method = HTTP_GET,  .handler = captive_redirect_handler },
