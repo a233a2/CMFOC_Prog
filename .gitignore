@@ -1,0 +1,29 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+compile_commands.json
+
+# Local bundled debug tools (keep git repo lightweight; see README/AGENT.md)
+.tools/
+
+# Python host environments & caches
+host/.venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+*.spec
+
+# Logs & temporary capture files
+logs/*.csv
+*.log
+.DS_Store
+Thumbs.db

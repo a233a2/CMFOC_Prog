@@ -1,0 +1,35 @@
+{
+  "folders": [
+    {
+      "path": "."
+    }
+  ],
+  "settings": {
+    "C_Cpp.default.configurationProvider": "cl.eide",
+    "files.encoding": "utf8",
+    "files.associations": {
+      "*.h": "c",
+      "*.S": "asm"
+    },
+    "files.exclude": {
+      ".tools": true,
+      "host/.venv": true,
+      "**/__pycache__": true
+    },
+    "search.exclude": {
+      ".tools/**": true,
+      "build/**": true,
+      "host/.venv/**": true
+    },
+    "EIDE.ARM.GCC.InstallDirectory": "${userHome}/.eide/tools/gcc_arm",
+    "EIDE.OpenOCD.ExePath": "${workspaceFolder}/.tools/openocd/bin/openocd.exe"
+  },
+  "extensions": {
+    "recommendations": [
+      "cl.eide",
+      "marus25.cortex-debug",
+      "ms-vscode.cpptools",
+      "ms-python.python"
+    ]
+  }
+}

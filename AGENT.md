@@ -1,0 +1,201 @@
+# CMFOC_Prog — Developer & Agent Handoff Manual
+
+> **Living Architecture, Hardware Reference, Protocol Contract & Progress Ledger**
+>
+> This file is the single source of truth for human developers and future AI agents working on the **CMFOC3 official firmware & Python Studio ecosystem**. Update the **Development Progress Log** at the end of every milestone.
+
+---
+
+## 1. Project Identity & Unified Versioning
+
+| Field | Value |
+| --- | --- |
+| **Product / Firmware Name** | `CMFOC_Prog1.0` (semver `1.0.0`) |
+| **Unified Protocol Version** | `PROTO_VER = 1.0` (`0x0100`, shared across Firmware UART/CAN + Python Studio GUI) |
+| **Primary Hardware Target (Now)** | `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, `GD32F527RMT7` LQFP64 @ 120 MHz IRC16M PLL) |
+| **Next Hardware Target (Planned)** | `CMFOC 3.1` (`GD32F527RMT7`, adds dual 32-bit hardware ABZ encoders + PA4 VBUS + PA3/PA2 NTC) |
+| **IDE / Build Environment** | VS Code + **EIDE 4.1** (`CMFOC_Prog.code-workspace`, `.eide/eide.yml`) + ARM GNU Toolchain 15.2 (`%USERPROFILE%\.eide\tools\gcc_arm`) |
+| **Debugger / Flasher** | **OpenOCD (GD32F527 build)** + **DAPLink (CMSIS-DAP)** |
+| **Host Application** | **CMFOC Studio** (`host/cmfoc_studio`, Python 3.12 + PySide6 + PyQtGraph + PySerial) |
+
+---
+
+## 2. Connected Bench Setup (Verified)
+
+- **Power Supply**: `24.0 V` DC, **current-limited to `1.0 A`** (SAFETY CRITICAL: keep test currents conservative, default `iq_limit = 0.50 A`, `cal_current = 0.35 A`, hard OCP `1500 mA` default / `2500 mA` max on 2208 bench!).
+- **Motors**: 2× **DengFOC-2208** (KV130, `PP = 7`, `Rs = 7.8 Ω`, `Ls = 4.25 mH`, `Flux = 0.0055 Wb`, `Kt = 0.0578 N·m/A`).
+- **Encoders**: 2× **AS5600** 12-bit magnetic encoders over I2C (`I2C0` for M1, `I2C1` for M2).
+- **PC Interfaces (Observed on Developer Machine)**:
+  - **DAPLink (CMSIS-DAP)**: `VID:PID = C251:F001` (SWD + `COM4`).
+  - **UART (CH343 High-Speed USB-TTL)**: `VID:PID = 1A86:55D3` (`COM10`, connected to `USART2` PC10/PC11, running at **1,500,000 bps / 1.5 Mbps**).
+  - **CAN Adapter (CANable 2.0 SLCAN)**: `VID:PID = 16D0:117E` (`COM13`, connected to `J4` CAN_H / CAN_L / GND @ 1 Mbps).
+
+---
+
+## 3. Hardware Pinout & Board Profile Matrix
+
+Board differences are isolated in `firmware/bsp/bsp_board.h` via `CMFOC_HW_REV_30` vs `CMFOC_HW_REV_31`:
+
+| Subsystem | CMFOC 3.0 (`CMFOC_HW_REV_30`) | CMFOC 3.1 (`CMFOC_HW_REV_31`) |
+| --- | --- | --- |
+| **Core Clock** | 120 MHz (`IRC16M` PLL), APB2=60 MHz, APB1=30 MHz, ADC=30 MHz | 120 MHz or 200 MHz (`8 MHz HSE` PLL) |
+| **M1 6-PWM (`TIMER0`, AF1)** | High: `PA8/PA9/PA10`, Low: `PB13/PB14/PB15`, BKIN: `PB12` | Same |
+| **M2 6-PWM (`TIMER7`, AF3)** | High: `PC6/PC7/PC8`, Low: `PA7/PB0/PB1`, BKIN: `PA6` | Same |
+| **Fault Monitor GPIO** | `PD2` (active LOW hardware fault readback), `OAEN=0` latched | Same |
+| **Phase Current ADC** | M1: `PC0` (`ADC1_IN10`), `PC1` (`ADC2_IN11`); M2: `PC2/PC3` (`ADC0_IN12/13`) | Same (`10 mΩ + INA181A1 20 V/V = 0.20 V/A`, inverted polarity `-3.3/(4095*0.20)`) |
+| **VBUS & NTC ADC** | `PA0` (`VBUS ÷13.4`), `PA1` (`T1`), `PA2` (`T2`) | `PA4` (`VBUS ÷13.4`), `PA3` (`T1`), `PA2` (`T2`) |
+| **I2C Encoders (AF4)** | M1: `I2C0` (`PB6` SCL / `PB7` SDA), M2: `I2C1` (`PB10` SCL / `PB11` SDA) | Same (`200 kHz`, explicit `Write 0x0C + ReSTART + 2B Read` + 9-clk recovery) |
+| **SPI Encoders (Future)** | `SPI0` (`PA5/PB4/PB5`, CS `PC4/PC5`) | Same |
+| **ABZ Encoders (3.1 Only)** | N/A | M1: `TIMER1` (`PA15/PB3` + Z `PC9`), M2: `TIMER4` (`PA0/PA1` + Z `PC14`) |
+| **CAN0 (`SIT1042AT/3`)** | `PB8` RX / `PB9` TX (`AF9`), `PC12` `CAN_STB` (LOW=normal), 120 Ω onboard | Same |
+| **USART2 Debug/Host** | `PC10` TX / `PC11` RX (`AF7`), **1,500,000 bps** 8N1 (exact div=20 @ 30 MHz) | Same |
+| **Status LED2** | `PC13` open-drain, **LOW = ON** | Same |
+| **NVM Flash Storage** | Bank 1 Page 0 (`0x08200000`, 4 KB, 64-bit ECC doubleword + CRC32) | Same (Bank 1 isolated from Bank 0 firmware!) |
+
+### Critical Timing & Safety Invariants (DO NOT BREAK!)
+1. **180° Interleaved PWM**: `TIMER0` and `TIMER7` run 20 kHz center-aligned PWM (`TOP = 3000`, deadtime `60 ticks = 500 ns`), started 180° (`25 µs`) out of phase so M1 and M2 ADC ISRs never collide.
+2. **Low-Side Sampling Window**: Duty spread is clamped to `0.75` (`[0.125, 0.875]`) so low-side MOSFETs stay ON around the PWM peak for clean INA181A1 current sampling.
+3. **NVIC Priority Hierarchy**:
+   - `0`: `TIMER7_Channel_IRQn` (M2 ADC0 SWICST trigger — strictly highest!)
+   - `1`: `ADC_IRQn` (20 kHz dual-axis current loop + SVPWM)
+   - `2`: `CAN0_RX0_IRQn` (non-blocking ring push)
+   - `3`: `USART2_IRQn` (1.5 Mbps RX/TX ring ISR — never preempts FOC!)
+   - `15`: `SysTick_IRQn` (1 ms system tick)
+4. **Hardware Break (`OAEN=0`)**: Never enable automatic output recovery (`OAEN`). Hardware BKIN faults must latch OFF until explicit user `CLEAR`.
+5. **Safe Boot**: Both power bridges initialize LOW as GPIO before timers start and remain OFF (`AXIS_READY`) on boot. Motors NEVER auto-spin on power-up.
+
+---
+
+## 4. Software Architecture
+
+```text
+CMFOC3_Progrem/
+├── AGENT.md                        # This living handoff document
+├── CMFOC_Prog.code-workspace       # VS Code + EIDE workspace
+├── .eide/                          # EIDE 4.1 config & gd32f527rm.cfg
+├── .vscode/                        # Build/Flash/GUI tasks & Cortex-Debug launch
+├── firmware/
+│   ├── Drivers/                    # Self-contained CMSIS + GD32F527 StdPeriph (DFP 1.5.0)
+│   ├── Startup/                    # startup_gd32f527.S, system_gd32f527.c, runtime.c
+│   ├── Linker/                     # gd32f527xM_flash.ld (4 MB Flash, 1 MB RAM)
+│   ├── bsp/
+│   │   ├── cmfoc_version.h         # Unified CMFOC_Prog1.0 & protocol v1.0 definitions
+│   │   ├── gd32f527_libopt.h       # StdPeriph include selection
+│   │   ├── bsp_board.h/.c          # Clock, GPIO, LED, DWT, TIMER1 timebase, FWDGT, board profile
+│   │   ├── bsp_pwm_adc.h/.c        # TIMER0/TIMER7, ADC0/1/2, BKIN, bridge control, NTC conversion
+│   │   ├── bsp_uart.h/.c           # USART2 1.5 Mbps IRQ-driven ring RX (1 KB) + TX (8 KB)
+│   │   └── bsp_can.h/.c            # CAN0 (125k..1M), RX ring, TX queue, Bus-Off auto-recovery
+│   ├── devices/
+│   │   ├── sensor_iface.h          # Unified sensor/estimator enum & interface (AS5600/SPI/ABZ/SMO)
+│   │   ├── enc_as5600.h/.c         # Concurrent dual I2C0/I2C1 AS5600 + 9-clk bus clear + diag
+│   │   └── flash_store.h/.c        # Bank 1 (0x08200000) versioned config + cal + cogging NVM
+│   ├── foc/
+│   │   ├── foc_math.h              # Fast FPU sin/cos, Clarke/Park, SVPWM, wrap/clip
+│   │   ├── foc_types.h             # States, modes, fault bitmasks, motor/loop params, telemetry
+│   │   ├── foc_observer.h/.c       # Critically-damped alpha-beta Luenberger observer (int32 turns + frac)
+│   │   ├── foc_axis.h/.c           # 20 kHz current loop + 2 kHz outer loop (Open/Torque/Speed/Pos/MIT)
+│   │   └── foc_calibration.h/.c    # Auto ALIGN (bidirectional sweep) + Phase 3 cogging/friction hooks
+│   ├── protocol/
+│   │   ├── proto_uart.h/.c         # Hybrid 1.5 Mbps UART: ASCII CLI + 0xAA 0xBB CRC16 binary frames
+│   │   └── proto_can.h/.c          # Unified CMFOC CAN v1.0 (MIT native + mode/upload/query/safety)
+│   └── app/
+│       └── main.c                  # Deterministic scheduler (20kHz ISR, 2kHz outer, telemetry, supervisor)
+├── host/
+│   ├── pyproject.toml              # uv / pip dependencies (PySide6, pyqtgraph, pyserial, numpy)
+│   ├── run_studio.ps1              # One-click CMFOC Studio launcher
+│   └── cmfoc_studio/               # Modular PySide6 + PyQtGraph desktop application
+├── docs/                           # Protocol specifications (UART v1.0, CAN v1.0)
+├── tests/                          # Host unit tests (protocol framing, CRC16, CAN codecs)
+└── tools/
+    ├── build.ps1                   # CLI ARM GCC build (mirrors EIDE config)
+    ├── export.ps1                  # Post-build HEX/BIN/size helper
+    ├── flash.ps1                   # OpenOCD + DAPLink flash & probe script
+    └── bench_verify.py             # Automated real-hardware bench verification script
+```
+
+---
+
+## 5. Unified Protocol Summary (`CMFOC_Prog1.0`, `PROTO_VER = 1.0`)
+
+### 5.1 Hybrid High-Speed UART (`USART2`, `1,500,000 bps`, 8N1)
+- **Commands (Host → MCU)**: Clean newline-terminated ASCII (`\n` / `\r\n`), replies with `OK ...` or `ERR ...`, plus async `EVENT ...` lines.
+  - Core: `PING`, `VERSION`, `BOARD`, `STATUS`, `PARAMS [1|2|ALL]`, `ENCDIAG`, `HELP`
+  - Control: `MODE <m> <OFF|OPEN|TORQUE|SPEED|POS|MIT>`, `START <m>`, `STOP [m]`, `CLEAR [m]`, `ZERO <m>`
+  - Targets: `OPEN <m> <vq_V> <rpm> [vd_V]`, `IQ <m> <A>`, `RPM <m> <rpm>`, `POS <m> <deg>`, `MIT <m> <p> <v> <kp> <kd> <tff>`
+  - Motor & Sensor Config: `MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb>`, `SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS>`
+  - Tuning: `TUNE <m> CUR <bw_hz>` or `TUNE <m> CURPI <kp> <ki>`, `TUNE <m> SPD <kp> <ki> [accel]`, `TUNE <m> POS <kp> <kd> [max_rpm]`, `TUNE <m> OBS <pll_bw> <spd_lpf> <lag_us>`, `LIMIT <m> <iq_A> <vlim_V> <ocp_mA>`, `DEFAULTS <m>`
+  - Calibration & Flash: `CAL <m>`, `SAVE`, `LOAD`, `ERASE`
+  - Telemetry Stream: `TELEM <OFF|BIN|CSV> [hz]` (default BIN 200 Hz, supports 10–1000 Hz!)
+  - CAN Config: `CAN SHOW`, `CAN ID <1|2> <rx_id> <master_id>`, `CAN BAUD <125..1000>`, `CAN MODE <ENABLE|DISABLE>`, `CAN UPLOAD <0|ms>`, `CAN POS <SINGLE|MULTI>`, `CAN PRESET <2208|STD>`, `CAN TIMEOUT <ms>`, `CAN LOOPBACK`
+- **Binary Telemetry Stream (MCU → Host)**:
+  - Unambiguous sync header `0xAA 0xBB` (non-ASCII bytes, cleanly interleaved with printable ASCII lines!).
+  - Frame layout: `[0xAA][0xBB][ver=0x10][type][len][payload[len]][crc16_lo][crc16_hi]` (CRC-16/CCITT-FALSE `0x1021`, init `0xFFFF`).
+  - `TYPE = 0x01` (**Dual-Axis Telemetry**, 96 bytes payload, little-endian packed):
+    - Header (16 B): `seq(u32)`, `uptime_ms(u32)`, `vbus_mv(u16)`, `t1_c10(i16)`, `t2_c10(i16)`, `flags(u16)`
+    - Per-axis ×2 (40 B each = 80 B): `state(u8)`, `fault(u8)`, `mode(u8)`, `flags(u8)` (bridge/enc_ok/enc_cal/sensor_type), `enc_raw(u16)`, `duty_pm(u16)`, `id_ma(i16)`, `iq_ma(i16)`, `iq_ref_ma(i16)`, `vd_mv(i16)`, `vq_mv(i16)`, `rpm_c10(i32)`, `rpm_ref_c10(i32)`, `pos_cdeg(i32)`, `pos_ref_cdeg(i32)`, `isr_us_c10(u16)`, `peak_ma(u16)`
+    - Total wire size: **103 bytes/frame** → at 1.5 Mbps (`150 KB/s`), **200 Hz = 20.6 KB/s (13.7% bus)**, **500 Hz = 51.5 KB/s (34.3% bus)**, **1000 Hz = 103 KB/s (68.7% bus)**!
+
+### 5.2 Unified CAN Protocol (`CMFOC_Prog1.0`, Classic CAN 2.0 @ 1 Mbps default)
+- **Standard 11-bit MIT Control (`node_id`, default M1=`0x01`, M2=`0x02`)**:
+  - Special frames (`FF FF FF FF FF FF FF <cmd>`): `FC` Enable, `FD` Disable, `FE` Zero Pos, `FB` Clear Fault, `F9` Torque mode, `FA` Speed mode, `F8` Pos mode, `F7` MIT mode.
+  - 8-byte packed MIT frame (`p:16 | v:12 | kp:12 | kd:12 | t_ff:12`) with immediate 8-byte feedback on `master_id` (default `0x00`).
+- **Structured Query/Command (`0x100 + node_id` → reply `0x200 + node_id`)**:
+  - `0x01`: Query firmware/protocol version (`CMFOC_Prog1.0`, HW rev, axis count)
+  - `0x02`: Query status (state, fault, mode, VBUS, temp, enc_cal)
+  - `0x03`: Set target (float32 torque/speed/pos depending on active mode)
+  - `0x04`: Set periodic upload rate & single/multi-turn position mode
+- Safety: Bus-Off auto-recovery, configurable heartbeat watchdog timeout, authority separation (`can enable/disable`) without blocking read-only CAN queries.
+
+---
+
+## 6. Phased Development Roadmap & Progress Ledger
+
+### Phase 1 — Foundation, BSP, EIDE & High-Speed Hybrid Protocol (`v1.0.0-alpha.1`)
+- [x] Directory tree, self-contained GD32F527 DFP 1.5.0 drivers, EIDE 4.1 project & VS Code workspace
+- [x] `bsp_board`, `bsp_pwm_adc` (with NVM suspend/resume guard), `bsp_uart` (1.5 Mbps Circular RX DMA0 CH1 + IRQ TX), `bsp_can`
+- [x] `enc_as5600` (dual concurrent I2C0/I2C1 + 9-clock bus clear) & `flash_store` (Bank 1 ECC NVM `0x08200000`)
+- [x] `proto_uart` (1.5 Mbps ASCII + `0xAA 0xBB` CRC16 binary telemetry) & `proto_can` (v1.0 MIT + structured query/cmd)
+
+### Phase 2 — Dual-Axis Sensored FOC Core & CMFOC Studio GUI (`v1.0.0-beta.1`)
+- [x] Portable FOC core (`foc_math`, `foc_observer`, `foc_axis`) with Open/Torque/Speed/Pos/MIT modes + Auto ALIGN + Flash persistence
+- [x] Build (`-Wall -Wextra -Werror`, 0 warnings), flash via DAPLink + OpenOCD, and full bench verification on live CMFOC 3.0 + 2× DengFOC-2208 + 2× AS5600
+- [x] **CMFOC Studio** Python GUI (PySide6 6.12 + PyQtGraph 0.14): Obsidian Lab dark UI, 60 fps multi-channel scope, vector rotor dials, dual-axis dashboard, live tuning, calibration, CAN/SLCAN panel, diagnostics console
+- [x] Automated unit tests (`tests/test_protocol.py`: 4/4 PASS) + live hardware & GUI verification + GitHub repo creation & push
+
+### Phase 3 — Advanced Compensation, Step Capture & Full CAN Suite (`v1.0.0-rc.1`) *(Next Stage)*
+- [ ] High-rate 20 kHz current step & 2 kHz speed step onboard capture + GUI bandwidth (`0.35/tr`) analyzer
+- [ ] Anti-Cogging 256-bin bidirectional ILC calibration + GUI LUT visualization + Flash storage
+- [ ] Friction identification & smooth Coulomb/viscous compensation + Deadtime voltage compensation
+- [ ] Full CANable/PCAN live CAN tester & bilateral demo integrated in CMFOC Studio + bench verification on `COM13`
+
+### Phase 4 — Release Packaging, Sensorless & CMFOC 3.1 (`v1.0.0` / `v1.1.0`) *(Future)*
+- [ ] PyInstaller Windows EXE packaging + full user/protocol manuals + GitHub Release `v1.0.0`
+- [ ] Per-axis Sensorless SMO/PLL estimator selectable from CMFOC Studio
+- [ ] `CMFOC_HW_REV_31` target: dual 32-bit ABZ quadrature encoders (`TIMER1`/`TIMER4` + Z EXTI), `PA4` VBUS, `PA3/PA2` NTC, SPI0 encoders
+
+---
+
+## 7. Quick Commands (Build / Flash / Studio)
+
+```powershell
+# Build firmware (matches EIDE CMFOC30_Release target)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build.ps1 -Target CMFOC30_Release
+
+# Flash via OpenOCD + DAPLink
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\flash.ps1 -Target CMFOC30_Release
+
+# Launch CMFOC Studio Python GUI
+powershell -NoProfile -ExecutionPolicy Bypass -File .\host\run_studio.ps1
+
+# Run unit tests
+.\host\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+---
+
+## 8. Development Progress Log
+
+| Date | Milestone / Commit | Summary & Verification Evidence |
+| --- | --- | --- |
+| 2026-12-08 | Project Bootstrap | Created `CMFOC_Prog1.0` repository structure, EIDE 4.1 config, GD32F527 DFP 1.5.0 self-contained drivers, build/flash scripts, and `AGENT.md`. Bench verified: CMFOC 3.0 on COM10 (CH343), DAPLink (COM4), CANable 2.0 (COM13), 23.93V PSU, 2× DengFOC-2208 + 2× AS5600 healthy. |
+| 2026-12-08 | `v1.0.0-beta.1` (Phase 1 & 2 Complete) | Full modular firmware (`-Wall -Wextra -Werror`, Flash ~76.9 KB / RAM ~15.3 KB) with 1.5 Mbps Circular RX DMA (`DMA0 CH1 SUBPERI4`), 20 kHz dual interleaved FOC (~1.6–1.7 µs idle / ~12 µs active peak ISR), Bank 1 Flash NVM with NVM ISR suspend/resume guard, and CMFOC CAN v1.0. Bench PASS: 500 Hz binary telemetry (1524 frames/3s, 0 CRC err, 0 gaps, 0 RX err), live CANable 2.0 version/status/MIT queries PASS, dual ALIGN + Flash SAVE (`saves=4`) PASS, dual SPEED (`M1=+60.31 / M2=-60.06 RPM`) PASS, dual POS (`M1=+180.00° / M2=-180.00°`) PASS. Built & live-verified **CMFOC Studio** PySide6 + PyQtGraph GUI + 4/4 host unit tests PASS. |

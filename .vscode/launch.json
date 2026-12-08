@@ -1,0 +1,24 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "GD32F527RM - OpenOCD + DAPLINK (CMFOC30_Release)",
+      "cwd": "${workspaceFolder}",
+      "executable": "${workspaceFolder}/build/CMFOC30_Release/CMFOC_Prog.elf",
+      "request": "launch",
+      "type": "cortex-debug",
+      "servertype": "openocd",
+      "serverpath": "${workspaceFolder}/.tools/openocd/bin/openocd.exe",
+      "searchDir": [
+        "${workspaceFolder}/.tools/openocd/openocd/scripts"
+      ],
+      "configFiles": [
+        "interface/cmsis-dap.cfg",
+        "${workspaceFolder}/.eide/gd32f527rm.cfg"
+      ],
+      "device": "GD32F527RM",
+      "runToEntryPoint": "main",
+      "preLaunchTask": "Build CMFOC_Prog Firmware (CMFOC30_Release)"
+    }
+  ]
+}

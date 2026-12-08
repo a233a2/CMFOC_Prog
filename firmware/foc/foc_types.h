@@ -1,0 +1,195 @@
+#ifndef FOC_TYPES_H
+#define FOC_TYPES_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "sensor_iface.h"
+
+/* ---- Default DengFOC-2208 KV130 Motor & Bench Safe Defaults ------------- */
+#define FOC_DEF_POLE_PAIRS      7U
+#define FOC_DEF_RS_OHM          7.80f
+#define FOC_DEF_LS_H            4.25e-3f
+#define FOC_DEF_FLUX_WB         0.0055f
+
+#define FOC_DEF_CUR_BW_HZ       250.0f
+#define FOC_DEF_SPD_KP          0.0080f     /* A / (rad/s) */
+#define FOC_DEF_SPD_KI          0.650f      /* A / rad     */
+#define FOC_DEF_POS_KP          12.0f       /* (rad/s) / rad */
+#define FOC_DEF_POS_KD          0.00f       /* (rad/s) / (rad/s) damping */
+#define FOC_DEF_POS_MAX_RPM     300.0f
+#define FOC_DEF_ACCEL_RPM_S     2500.0f
+#define FOC_DEF_IQ_LIM_A        0.50f       /* Safe default for 24V 1A PSU bench! */
+#define FOC_DEF_VLIM_V          10.0f
+#define FOC_DEF_OCP_MA          1500U
+#define FOC_DEF_PLL_BW_HZ       120.0f
+#define FOC_DEF_SPD_LPF_HZ      200.0f
+#define FOC_DEF_ENC_LAG_US      250.0f
+#define FOC_DEF_CAL_CUR_A       0.35f       /* Safe for 24V 1A PSU bench! */
+#define FOC_DEF_OPEN_VQ_V       1.50f
+#define FOC_DEF_OPEN_RPM        30.0f
+
+#define FOC_MAX_CMD_RPM         1500.0f
+#define FOC_OVERSPEED_RPM       2500.0f
+#define FOC_ENC_GLITCH_RAD      0.35f
+#define FOC_ENC_TIMEOUT_MS      25U
+
+typedef enum {
+    AXIS_CALIBRATE_ADC = 0U,
+    AXIS_READY         = 1U,
+    AXIS_BOOTSTRAP     = 2U,
+    AXIS_ENC_CAL       = 3U,
+    AXIS_RUN           = 4U,
+    AXIS_FAULT         = 5U
+} axis_state_t;
+
+typedef enum {
+    MODE_OFF    = 0U,
+    MODE_OPEN   = 1U,
+    MODE_TORQUE = 2U,
+    MODE_SPEED  = 3U,
+    MODE_POS    = 4U,
+    MODE_MIT    = 5U
+} ctrl_mode_t;
+
+typedef enum {
+    FAULT_NONE        = 0U,
+    FAULT_CLOCK       = 1U,
+    FAULT_ADC_OFFSET  = 2U,
+    FAULT_ADC_TIMEOUT = 3U,
+    FAULT_TIMING      = 4U,
+    FAULT_BUS_RANGE   = 5U,
+    FAULT_DRIVER_BKIN = 6U,
+    FAULT_OVERCURRENT = 7U,
+    FAULT_OVERTEMP    = 8U,
+    FAULT_ENC_LOSS    = 9U,
+    FAULT_ENC_CAL     = 10U,
+    FAULT_OVERSPEED   = 11U
+} axis_fault_t;
+
+typedef enum {
+    CUR_LOOP_IMC      = 0U, /* Kp = wc * Ls, Ki = wc * Rs */
+    CUR_LOOP_EXPLICIT = 1U  /* User-specified Kp [V/A], Ki [V/(A*s)] */
+} cur_loop_mode_t;
+
+typedef struct {
+    float u;
+    float v;
+    float w;
+} foc_duty_t;
+
+/* Persistent motor & control parameters per axis */
+typedef struct {
+    /* Motor electrical model & feedback source */
+    uint8_t  pole_pairs;
+    uint8_t  sensor_type;       /* sensor_type_t */
+    uint8_t  cur_loop_mode;     /* cur_loop_mode_t */
+    uint8_t  ff_enable;         /* cross-coupling + BEMF feedforward */
+    float    rs_ohm;
+    float    ls_h;
+    float    flux_wb;
+
+    /* Current / Speed / Position loop parameters */
+    float    cur_bw_hz;
+    float    cur_kp;            /* V / A (used when cur_loop_mode == CUR_LOOP_EXPLICIT) */
+    float    cur_ki;            /* V / (A*s) */
+    float    spd_kp;            /* A / (rad/s) */
+    float    spd_ki;            /* A / rad */
+    float    pos_kp;            /* (rad/s) / rad */
+    float    pos_kd;            /* velocity damping gain */
+    float    pos_max_rpm;
+    float    accel_rpm_s;
+
+    /* Observer & calibration */
+    float    pll_bw_hz;
+    float    spd_lpf_hz;
+    float    enc_lag_us;
+    float    cal_current_a;
+
+    /* Safety limits */
+    float    iq_limit_a;
+    float    vlim_v;
+    uint32_t ocp_ma;
+} foc_config_t;
+
+/* Live command targets (RAM-only, cleared/held safely on mode switch) */
+typedef struct {
+    ctrl_mode_t mode;
+    float       target_iq_a;
+    float       target_rpm;
+    float       target_pos_deg;
+    float       mit_p_des;      /* rad */
+    float       mit_v_des;      /* rad/s */
+    float       mit_kp;         /* N*m / rad */
+    float       mit_kd;         /* N*m*s / rad */
+    float       mit_t_ff;       /* N*m */
+    float       open_vd_v;
+    float       open_vq_v;
+    float       open_rpm;
+} foc_command_t;
+
+/* Multi-turn mechanical observer state (2 kHz domain) */
+typedef struct {
+    uint8_t  calibrated;
+    int8_t   dir;               /* +1 or -1 */
+    float    elec_zero;         /* [0, 2*pi) rad */
+    float    cal_err_deg;
+
+    uint8_t  valid;
+    uint8_t  seeded;
+    uint16_t raw;
+    uint32_t fail_streak;
+    uint32_t glitch_count;
+    uint32_t sample_tick;
+
+    /* Exact multi-turn angle: turns * 2*pi + frac_rad (no float32 drift!) */
+    int32_t  turns;
+    float    frac_rad;
+    float    pll_omega;         /* mech rad/s (raw encoder frame) */
+    float    omega_filt;        /* filtered mech rad/s (signed electrical-forward frame) */
+    double   pos_zero_deg;      /* user zero offset [deg] */
+} foc_observer_t;
+
+/* Live telemetry snapshot per axis */
+typedef struct {
+    uint32_t state;
+    uint32_t fault;
+    uint32_t mode;
+    uint32_t bridge_on;
+    uint32_t samples;
+    uint32_t max_cycles;
+    uint32_t min_write_ticks;
+
+    uint32_t raw_u;
+    uint32_t raw_v;
+    uint32_t zero_u;
+    uint32_t zero_v;
+    int32_t  iu_ma;
+    int32_t  iv_ma;
+    uint32_t peak_ma;
+    int32_t  id_ma;
+    int32_t  iq_ma;
+    int32_t  iq_ref_ma;
+    int32_t  vd_mv;
+    int32_t  vq_mv;
+    uint32_t duty_spread_pm;
+
+    uint32_t enc_raw;
+    uint32_t enc_valid;
+    uint32_t enc_cal;
+    int32_t  enc_dir;
+    int32_t  enc_zero_mrad;
+    int32_t  cal_err_cdeg;
+
+    int32_t  rpm_c10;
+    int32_t  rpm_ref_c10;
+    int32_t  pos_cdeg;          /* 0.01 deg, multi-turn relative to pos_zero */
+    int32_t  pos_ref_cdeg;
+    int32_t  theta_e_mrad;
+} axis_telem_t;
+
+const char *foc_state_name(uint32_t st);
+const char *foc_mode_name(uint32_t m);
+const char *foc_fault_name(uint32_t f);
+
+#endif /* FOC_TYPES_H */

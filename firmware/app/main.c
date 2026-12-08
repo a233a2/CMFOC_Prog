@@ -1,0 +1,1503 @@
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bsp_board.h"
+#include "bsp_can.h"
+#include "bsp_pwm_adc.h"
+#include "bsp_uart.h"
+#include "cmfoc_version.h"
+#include "enc_as5600.h"
+#include "flash_store.h"
+#include "foc_axis.h"
+#include "foc_math.h"
+#include "foc_observer.h"
+#include "proto_can.h"
+#include "proto_uart.h"
+
+/* ==========================================================================
+ * CMFOC_Prog1.0 Main Application & Real-Time Orchestrator
+ * ========================================================================== */
+
+#define BOARD_TELEM_MAGIC   0x434D4631U /* "CMF1" */
+#define PENDING_NONE        0U
+#define PENDING_ALIGN       1U
+#define PENDING_START       2U
+#define PENDING_STOP        3U
+#define PENDING_CLEAR       4U
+
+typedef struct {
+    uint32_t     magic;
+    uint32_t     bus_mv;
+    uint32_t     fault_pin;
+    uint32_t     reset_flags;
+    uint32_t     enc_loop_us_max;
+    uint32_t     timing_diag[4];
+    axis_telem_t ax[2];
+} board_runtime_t;
+
+volatile board_runtime_t g_board = {
+    .magic = BOARD_TELEM_MAGIC,
+    .ax = {
+        { .min_write_ticks = UINT32_MAX },
+        { .min_write_ticks = UINT32_MAX }
+    }
+};
+
+typedef struct {
+    unsigned          idx;
+    foc_axis_t        foc;
+    uint32_t          stable_ticks;
+    uint32_t          cal_count, sum_u, sum_v;
+    uint32_t          lo_u, lo_v, hi_u, hi_v;
+    uint32_t          bootstrap_ticks;
+    uint32_t          next_state;
+    uint32_t          prev_samples;
+    uint32_t          overtemp_ms;
+    volatile uint32_t pending;
+    volatile uint8_t  cal_done_flag;
+} drive_axis_t;
+
+static drive_axis_t g_drv[2] = {
+    { .idx = 0U, .lo_u = 4095U, .lo_v = 4095U },
+    { .idx = 1U, .lo_u = 4095U, .lo_v = 4095U }
+};
+
+static telem_mode_t g_telem_mode     = TELEM_OFF;
+static uint32_t     g_telem_hz       = 200U;
+static uint32_t     g_telem_seq      = 0U;
+static uint32_t     g_last_telem_t1  = 0U;
+static bool         g_flash_loaded   = false;
+static bool         g_keep_armed     = false;
+static uint32_t     g_last_keep_ms   = 0U;
+static uint32_t     g_keep_timeout_ms = 2000U;
+
+/* ========================= Safety & Fault Helpers ========================= */
+
+static void axis_bridge_off(drive_axis_t *d)
+{
+    bsp_bridge_disable(d->idx);
+    g_board.ax[d->idx].bridge_on = 0U;
+}
+
+static void trip_axis(drive_axis_t *d, axis_fault_t reason)
+{
+    axis_bridge_off(d);
+    g_board.ax[d->idx].fault = (uint32_t)reason;
+    g_board.ax[d->idx].state = AXIS_FAULT;
+    d->pending = PENDING_NONE;
+}
+
+static void trip_both(axis_fault_t reason)
+{
+    trip_axis(&g_drv[0], reason);
+    trip_axis(&g_drv[1], reason);
+}
+
+static void fatal_cpu_fault(void)
+{
+    __disable_irq();
+    bsp_bridge_disable_all();
+    bsp_motor_gpios_safe_off();
+    trip_both(FAULT_TIMING);
+    for (;;) { __WFI(); }
+}
+
+void NMI_Handler(void)        { fatal_cpu_fault(); }
+void HardFault_Handler(void)  { fatal_cpu_fault(); }
+void MemManage_Handler(void)  { fatal_cpu_fault(); }
+void BusFault_Handler(void)   { fatal_cpu_fault(); }
+void UsageFault_Handler(void) { fatal_cpu_fault(); }
+
+static inline bool bus_ready_ok(uint32_t mv)
+{
+    return (mv >= BSP_BUS_READY_MIN_MV) && (mv <= BSP_BUS_READY_MAX_MV);
+}
+
+static inline bool bus_run_ok(uint32_t mv)
+{
+    return (mv >= BSP_BUS_RUN_MIN_MV) && (mv <= BSP_BUS_RUN_MAX_MV);
+}
+
+static inline uint32_t abs_ma(float a)
+{
+    return (uint32_t)(((a < 0.0f) ? -a : a) * 1000.0f);
+}
+
+static void reset_adc_cal(drive_axis_t *d)
+{
+    d->stable_ticks = 0U;
+    d->cal_count    = 0U;
+    d->sum_u        = 0U;
+    d->sum_v        = 0U;
+    d->lo_u         = 4095U;
+    d->lo_v         = 4095U;
+    d->hi_u         = 0U;
+    d->hi_v         = 0U;
+    d->overtemp_ms  = 0U;
+    g_board.ax[d->idx].fault = FAULT_NONE;
+    g_board.ax[d->idx].state = AXIS_CALIBRATE_ADC;
+}
+
+static void step_adc_cal(drive_axis_t *d, uint32_t u, uint32_t v)
+{
+    d->sum_u += u;
+    d->sum_v += v;
+    if (u < d->lo_u) { d->lo_u = u; }
+    if (v < d->lo_v) { d->lo_v = v; }
+    if (u > d->hi_u) { d->hi_u = u; }
+    if (v > d->hi_v) { d->hi_v = v; }
+    if (++d->cal_count != BSP_OFFSET_SAMPLES) { return; }
+
+    volatile axis_telem_t *t = &g_board.ax[d->idx];
+    t->zero_u = (d->sum_u + BSP_OFFSET_SAMPLES / 2U) / BSP_OFFSET_SAMPLES;
+    t->zero_v = (d->sum_v + BSP_OFFSET_SAMPLES / 2U) / BSP_OFFSET_SAMPLES;
+    if ((d->lo_u < 1850U) || (d->hi_u > 2250U) ||
+        (d->lo_v < 1850U) || (d->hi_v > 2250U) ||
+        ((d->hi_u - d->lo_u) > 45U) || ((d->hi_v - d->lo_v) > 45U)) {
+        trip_axis(d, FAULT_ADC_OFFSET);
+    } else {
+        t->state = AXIS_READY;
+    }
+}
+
+static void begin_bootstrap(drive_axis_t *d, uint32_t target_state)
+{
+    volatile axis_telem_t *t = &g_board.ax[d->idx];
+    const int32_t du = (int32_t)t->raw_u - (int32_t)t->zero_u;
+    const int32_t dv = (int32_t)t->raw_v - (int32_t)t->zero_v;
+    if ((du < -35) || (du > 35) || (dv < -35) || (dv > 35)) {
+        trip_axis(d, FAULT_ADC_OFFSET);
+        return;
+    }
+    if (bsp_temp_get_c10(d->idx) > BSP_TEMP_TRIP_C10) {
+        trip_axis(d, FAULT_OVERTEMP);
+        return;
+    }
+
+    axis_bridge_off(d);
+    bsp_bridge_set_zero_duties(d->idx);
+    bsp_bridge_brk_flag_clear(d->idx);
+
+    t->peak_ma         = 0U;
+    t->min_write_ticks = UINT32_MAX;
+    d->bootstrap_ticks = 0U;
+    d->next_state      = target_state;
+    if (target_state == AXIS_ENC_CAL) {
+        foc_axis_start_align(&d->foc);
+    } else {
+        foc_axis_reset_controllers(&d->foc);
+    }
+    t->state = AXIS_BOOTSTRAP;
+}
+
+/* ========================= 20 kHz ADC ISR Callback ======================== */
+
+static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
+{
+    const uint32_t cyc0 = bsp_dwt_cycles();
+    drive_axis_t *d = &g_drv[idx];
+    volatile axis_telem_t *t = &g_board.ax[idx];
+
+    if (!s->adc_pair_ok) {
+        trip_axis(d, FAULT_ADC_TIMEOUT);
+        return;
+    }
+
+    if ((t->samples != 0U) &&
+        ((s->interval_ticks < 2750U) || (s->interval_ticks > 3250U) || !s->timer_dir_down)) {
+        if (t->state != AXIS_FAULT) {
+            g_board.timing_diag[0] = 10U + idx;
+            g_board.timing_diag[1] = s->interval_ticks;
+            g_board.timing_diag[2] = s->timer_dir_down;
+            g_board.timing_diag[3] = s->timer_cnt;
+            trip_axis(d, FAULT_TIMING);
+        }
+    }
+
+    ++t->samples;
+    t->raw_u = s->raw_u;
+    t->raw_v = s->raw_v;
+    t->mode  = (uint32_t)d->foc.cmd.mode;
+
+    const uint32_t bus_mv = (uint32_t)((float)s->vbus_raw * BSP_BUS_MV_PER_COUNT + 0.5f);
+    g_board.bus_mv        = bus_mv;
+    const bool flt_ok     = bsp_fault_pin_is_ok();
+    g_board.fault_pin     = flt_ok ? 1U : 0U;
+
+    const uint32_t act = d->pending;
+    if (t->state == AXIS_FAULT) {
+        if (act == PENDING_CLEAR) {
+            d->pending = PENDING_NONE;
+            if ((t->fault != FAULT_CLOCK) && (t->fault != FAULT_ADC_TIMEOUT) &&
+                flt_ok && bus_ready_ok(bus_mv)) {
+                reset_adc_cal(d);
+            }
+        }
+        goto done_isr;
+    }
+
+    if ((t->state == AXIS_CALIBRATE_ADC) || (t->state == AXIS_READY)) {
+        if (bus_ready_ok(bus_mv) && flt_ok) {
+            if (d->stable_ticks < (BSP_PWM_HZ / 5U)) { ++d->stable_ticks; }
+        } else {
+            d->stable_ticks = 0U;
+        }
+        if (d->stable_ticks != (BSP_PWM_HZ / 5U)) { goto done_isr; }
+
+        if (t->state == AXIS_CALIBRATE_ADC) {
+            step_adc_cal(d, s->raw_u, s->raw_v);
+        } else if (act == PENDING_ALIGN) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_ENC_CAL);
+        } else if (act == PENDING_START) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_RUN);
+        } else if ((act == PENDING_STOP) || (act == PENDING_CLEAR)) {
+            d->pending = PENDING_NONE;
+        }
+        goto done_isr;
+    }
+
+    /* Active states: immediate STOP check first */
+    if (act == PENDING_STOP) {
+        d->pending = PENDING_NONE;
+        axis_bridge_off(d);
+        t->state          = AXIS_READY;
+        t->id_ma          = 0;
+        t->iq_ma          = 0;
+        t->iq_ref_ma      = 0;
+        t->vd_mv          = 0;
+        t->vq_mv          = 0;
+        t->duty_spread_pm = 0U;
+        goto done_isr;
+    }
+
+    if (!flt_ok || bsp_bridge_brk_flag_get(idx) ||
+        ((t->bridge_on != 0U) && !bsp_bridge_is_poen_active(idx))) {
+        trip_axis(d, FAULT_DRIVER_BKIN);
+        goto done_isr;
+    }
+    if (!bus_run_ok(bus_mv)) {
+        trip_axis(d, FAULT_BUS_RANGE);
+        goto done_isr;
+    }
+
+    const float iu     = (float)((int32_t)s->raw_u - (int32_t)t->zero_u) * BSP_PHASE_A_PER_COUNT;
+    const float iv     = (float)((int32_t)s->raw_v - (int32_t)t->zero_v) * BSP_PHASE_A_PER_COUNT;
+    const uint32_t uma = abs_ma(iu);
+    const uint32_t vma = abs_ma(iv);
+    const uint32_t wma = abs_ma(iu + iv);
+    uint32_t peak = (uma > vma) ? uma : vma;
+    if (wma > peak)       { peak = wma; }
+    if (peak > t->peak_ma) { t->peak_ma = peak; }
+    t->iu_ma = (int32_t)(1000.0f * iu);
+    t->iv_ma = (int32_t)(1000.0f * iv);
+    if (peak >= d->foc.cfg.ocp_ma) {
+        trip_axis(d, FAULT_OVERCURRENT);
+        goto done_isr;
+    }
+
+    if (t->state == AXIS_BOOTSTRAP) {
+        if (d->bootstrap_ticks == 0U) {
+            bsp_bridge_enable(idx);
+            t->bridge_on = 1U;
+        }
+        if (++d->bootstrap_ticks < (BSP_PWM_HZ / 500U)) { goto done_isr; }
+        t->state = d->next_state;
+    }
+
+    foc_duty_t duty;
+    bool cal_done = false;
+    const axis_fault_t f = foc_axis_step_20k(
+        &d->foc, t, iu, iv, (float)bus_mv * 0.001f, t->samples, &duty, &cal_done);
+    if (f != FAULT_NONE) {
+        trip_axis(d, f);
+        goto done_isr;
+    }
+    if (cal_done) {
+        axis_bridge_off(d);
+        t->state         = AXIS_READY;
+        d->cal_done_flag = 1U;
+        goto done_isr;
+    }
+
+    uint32_t cnt = 0U, dir_down = 0U;
+    if (!bsp_bridge_check_write_window(idx, &cnt, &dir_down)) {
+        g_board.timing_diag[0] = 20U + idx;
+        g_board.timing_diag[1] = 0U;
+        g_board.timing_diag[2] = dir_down;
+        g_board.timing_diag[3] = cnt;
+        trip_axis(d, FAULT_TIMING);
+        goto done_isr;
+    }
+    if (cnt < t->min_write_ticks) { t->min_write_ticks = cnt; }
+    bsp_bridge_set_duties(idx, duty.u, duty.v, duty.w);
+
+done_isr:
+    {
+        const uint32_t elapsed = bsp_dwt_cycles() - cyc0;
+        if (elapsed > t->max_cycles) { t->max_cycles = elapsed; }
+    }
+}
+
+/* ========================= Snapshot & Telemetry =========================== */
+
+static void snapshot_axis(unsigned idx, axis_telem_t *out)
+{
+    uint32_t s0, s1;
+    unsigned tries = 0U;
+    do {
+        s0 = g_board.ax[idx].samples;
+        __DMB();
+        *out = g_board.ax[idx];
+        __DMB();
+        s1 = g_board.ax[idx].samples;
+    } while ((s0 != s1) && (++tries < 4U));
+}
+
+static int16_t clip_i16(int32_t v)
+{
+    if (v >  32767) { return  32767; }
+    if (v < -32768) { return -32768; }
+    return (int16_t)v;
+}
+
+static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
+{
+    can_proto_cfg_t ccfg;
+    can_proto_stats_t cst;
+    proto_can_get_cfg(&ccfg);
+    proto_can_get_stats(&cst);
+
+    p->seq       = ++g_telem_seq;
+    p->uptime_ms = now_ms;
+    p->vbus_mv   = (uint16_t)((g_board.bus_mv > 65535U) ? 65535U : g_board.bus_mv);
+    p->t1_c10    = clip_i16(bsp_temp_get_c10(0U));
+    p->t2_c10    = clip_i16(bsp_temp_get_c10(1U));
+    p->board_flags = (uint16_t)(
+        (g_board.fault_pin ? 0x01U : 0x00U) |
+        (g_flash_loaded    ? 0x02U : 0x00U) |
+        (cst.hw.ready      ? 0x04U : 0x00U) |
+        (ccfg.motion_enabled ? 0x08U : 0x00U) |
+        (cst.hw.bus_off    ? 0x10U : 0x00U));
+
+    for (unsigned i = 0U; i < 2U; ++i) {
+        axis_telem_t a;
+        snapshot_axis(i, &a);
+        const foc_config_t *cfg = &g_drv[i].foc.cfg;
+        proto_axis_telem_t *dst = &p->ax[i];
+
+        dst->state = (uint8_t)a.state;
+        dst->fault = (uint8_t)a.fault;
+        dst->mode  = (uint8_t)a.mode;
+        dst->flags = (uint8_t)(
+            (a.bridge_on ? 0x01U : 0x00U) |
+            (a.enc_valid ? 0x02U : 0x00U) |
+            (a.enc_cal   ? 0x04U : 0x00U) |
+            ((cfg->cur_loop_mode == (uint8_t)CUR_LOOP_EXPLICIT) ? 0x08U : 0x00U) |
+            ((cfg->sensor_type & 0x03U) << 4U) |
+            (cfg->ff_enable ? 0x40U : 0x00U));
+        dst->enc_raw      = (uint16_t)(a.enc_raw & 0x0FFFU);
+        dst->duty_pm      = (uint16_t)((a.duty_spread_pm > 1000U) ? 1000U : a.duty_spread_pm);
+        dst->id_ma        = clip_i16(a.id_ma);
+        dst->iq_ma        = clip_i16(a.iq_ma);
+        dst->iq_ref_ma    = clip_i16(a.iq_ref_ma);
+        dst->vd_mv        = clip_i16(a.vd_mv);
+        dst->vq_mv        = clip_i16(a.vq_mv);
+        dst->peak_ma      = (uint16_t)((a.peak_ma > 65535U) ? 65535U : a.peak_ma);
+        dst->rpm_c10      = a.rpm_c10;
+        dst->rpm_ref_c10  = a.rpm_ref_c10;
+        dst->pos_cdeg     = a.pos_cdeg;
+        dst->pos_ref_cdeg = a.pos_ref_cdeg;
+        dst->isr_us_c10   = (uint16_t)((a.max_cycles * 10U) / (BSP_CORE_HZ / 1000000U));
+        dst->theta_e_mrad = clip_i16(a.theta_e_mrad);
+    }
+}
+
+/* ========================= CAN Callbacks ================================== */
+
+static void can_cb_enable(unsigned idx)
+{
+    if (idx >= 2U) { return; }
+    __disable_irq();
+    foc_axis_t *ax = &g_drv[idx].foc;
+    if ((g_board.ax[idx].state == AXIS_READY) && g_board.fault_pin &&
+        bus_ready_ok(g_board.bus_mv) && ax->obs.valid && ax->obs.calibrated) {
+        if (ax->cmd.mode == MODE_MIT) {
+            ax->cmd.mit_p_des = (float)(foc_observer_pos_deg_rel(&ax->obs) * (double)FOC_DEG_TO_RAD);
+            ax->cmd.mit_v_des = 0.0f;
+            ax->cmd.mit_kp    = 0.0f;
+            ax->cmd.mit_kd    = 0.0f;
+            ax->cmd.mit_t_ff  = 0.0f;
+        }
+        g_drv[idx].pending = PENDING_START;
+    }
+    __enable_irq();
+}
+
+static void can_cb_disable(unsigned idx)
+{
+    if (idx >= 2U) { return; }
+    __disable_irq();
+    g_drv[idx].foc.cmd.mit_kp    = 0.0f;
+    g_drv[idx].foc.cmd.mit_kd    = 0.0f;
+    g_drv[idx].foc.cmd.mit_t_ff  = 0.0f;
+    g_drv[idx].foc.cmd.mit_v_des = 0.0f;
+    g_drv[idx].pending           = PENDING_STOP;
+    __enable_irq();
+}
+
+static void can_cb_zero_pos(unsigned idx)
+{
+    if (idx >= 2U) { return; }
+    if (g_board.ax[idx].bridge_on != 0U) { return; }
+    __disable_irq();
+    foc_observer_zero_position(&g_drv[idx].foc.obs);
+    g_drv[idx].foc.cmd.target_pos_deg = 0.0f;
+    g_drv[idx].foc.cmd.mit_p_des      = 0.0f;
+    __enable_irq();
+}
+
+static void can_cb_clear_fault(unsigned idx)
+{
+    if (idx >= 2U) { return; }
+    g_drv[idx].pending = PENDING_CLEAR;
+}
+
+static bool can_cb_set_mode(unsigned idx, ctrl_mode_t mode)
+{
+    if ((idx >= 2U) || (g_board.ax[idx].bridge_on != 0U)) { return false; }
+    __disable_irq();
+    g_drv[idx].foc.cmd.mode = mode;
+    __enable_irq();
+    return true;
+}
+
+static void can_cb_set_target(unsigned idx, ctrl_mode_t mode, float val)
+{
+    if (idx >= 2U) { return; }
+    __disable_irq();
+    foc_command_t *c = &g_drv[idx].foc.cmd;
+    if (mode == MODE_TORQUE)     { c->target_iq_a    = val; }
+    else if (mode == MODE_SPEED) { c->target_rpm     = val; }
+    else if (mode == MODE_POS)   { c->target_pos_deg = val; }
+    __enable_irq();
+}
+
+static void can_cb_mit_cmd(unsigned idx, float p_des, float v_des,
+                           float kp, float kd, float t_ff)
+{
+    if (idx >= 2U) { return; }
+    __disable_irq();
+    foc_command_t *c = &g_drv[idx].foc.cmd;
+    c->mode      = MODE_MIT;
+    c->mit_p_des = p_des;
+    c->mit_v_des = v_des;
+    c->mit_kp    = kp;
+    c->mit_kd    = kd;
+    c->mit_t_ff  = t_ff;
+    __enable_irq();
+}
+
+static void can_cb_timeout(unsigned idx)
+{
+    can_cb_disable(idx);
+    char msg[64];
+    (void)snprintf(msg, sizeof(msg), "EVENT CAN_TIMEOUT M%u\r\n", idx + 1U);
+    (void)bsp_uart_puts(msg);
+}
+
+static void can_cb_get_fb(unsigned idx, can_axis_fb_t *out)
+{
+    if ((idx >= 2U) || (out == NULL)) { return; }
+    axis_telem_t a;
+    snapshot_axis(idx, &a);
+    out->pos_rad         = (float)a.pos_cdeg * (FOC_DEG_TO_RAD * 0.01f);
+    out->single_turn_rad = foc_observer_single_turn_deg(&g_drv[idx].foc.obs) * FOC_DEG_TO_RAD;
+    out->vel_rads        = (float)a.rpm_c10 * (FOC_RPM_TO_RADS * 0.1f);
+    out->tau_nm          = (float)a.iq_ma * 0.001f * foc_config_kt(&g_drv[idx].foc.cfg);
+    out->state           = (uint8_t)a.state;
+    out->fault           = (uint8_t)a.fault;
+    out->mode            = (uint8_t)a.mode;
+    out->flags           = (uint8_t)((a.bridge_on ? 1U : 0U) | (a.enc_valid ? 2U : 0U) | (a.enc_cal ? 4U : 0U));
+    out->vbus_mv         = (uint16_t)((g_board.bus_mv > 65535U) ? 65535U : g_board.bus_mv);
+    int32_t tc = bsp_temp_get_c10(idx) / 10;
+    if (tc < -40) { tc = -40; }
+    if (tc > 125) { tc = 125; }
+    out->t_mos_c = (int8_t)tc;
+}
+
+static bool can_cb_is_bridge_on(unsigned idx)
+{
+    return (idx < 2U) && (g_board.ax[idx].bridge_on != 0U);
+}
+
+/* ========================= ASCII CLI Command Engine ======================= */
+
+static void str_toupper(char *s)
+{
+    for (; *s != '\0'; ++s) {
+        if ((*s >= 'a') && (*s <= 'z')) { *s = (char)(*s - 'a' + 'A'); }
+    }
+}
+
+static const char *skip_ws(const char *p)
+{
+    while ((*p == ' ') || (*p == '\t')) { ++p; }
+    return p;
+}
+
+static uint32_t parse_axis_mask(const char **pp)
+{
+    const char *p = skip_ws(*pp);
+    if ((strncmp(p, "ALL", 3U) == 0) && ((p[3] == '\0') || (p[3] == ' '))) {
+        *pp = p + 3;
+        return 3U;
+    }
+    if ((p[0] == '1') && ((p[1] == '\0') || (p[1] == ' '))) { *pp = p + 1; return 1U; }
+    if ((p[0] == '2') && ((p[1] == '\0') || (p[1] == ' '))) { *pp = p + 1; return 2U; }
+    if (((p[0] == '0') || (p[0] == 'A')) && ((p[1] == '\0') || (p[1] == ' '))) { *pp = p + 1; return 3U; }
+    return 0U;
+}
+
+static bool any_bridge_active(void)
+{
+    return (g_board.ax[0].bridge_on != 0U) || (g_board.ax[1].bridge_on != 0U) ||
+           (g_board.ax[0].state == AXIS_ENC_CAL) || (g_board.ax[1].state == AXIS_ENC_CAL);
+}
+
+static void reply_version(void)
+{
+    char buf[192];
+    (void)snprintf(buf, sizeof(buf),
+        "VERSION release=%s fw=%s proto=%s hw=%s mcu=GD32F527RMT7 core_hz=%lu pwm_hz=%u baud=%lu\r\n",
+        CMFOC_RELEASE_TAG, CMFOC_FW_VERSION_STR, CMFOC_PROTO_VER_STR, CMFOC_HW_REV_STR,
+        (unsigned long)BSP_CORE_HZ, (unsigned)BSP_PWM_HZ, (unsigned long)bsp_uart_get_baud());
+    (void)bsp_uart_puts(buf);
+}
+
+static void reply_board(void)
+{
+    bsp_uart_stats_t us;
+    flash_store_info_t fi;
+    bsp_uart_get_stats(&us);
+    flash_store_get_info(&fi);
+    char buf[256];
+    (void)snprintf(buf, sizeof(buf),
+        "BOARD release=%s hw=%s vbus=%lu.%03luV flt_ok=%u T1=%ld.%01ldC T2=%ld.%01ldC "
+        "hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA enc_us=%lu flash=%u(saves=%lu) "
+        "uart_baud=%lu rxerr=%lu txdrop=%lu uptime_ms=%lu\r\n",
+        CMFOC_RELEASE_TAG, CMFOC_HW_REV_STR,
+        (unsigned long)(g_board.bus_mv / 1000U), (unsigned long)(g_board.bus_mv % 1000U),
+        (unsigned)g_board.fault_pin,
+        (long)(bsp_temp_get_c10(0U) / 10), (long)labs((long)(bsp_temp_get_c10(0U) % 10)),
+        (long)(bsp_temp_get_c10(1U) / 10), (long)labs((long)(bsp_temp_get_c10(1U) % 10)),
+        (double)BSP_HARD_IQ_LIM_A, (double)BSP_HARD_VLIM_V, (unsigned)BSP_HARD_OCP_MA,
+        (unsigned long)g_board.enc_loop_us_max,
+        fi.valid ? 1U : 0U, (unsigned long)fi.save_count,
+        (unsigned long)us.baud, (unsigned long)us.rx_errors, (unsigned long)us.tx_drops,
+        (unsigned long)bsp_millis());
+    (void)bsp_uart_puts(buf);
+}
+
+static void reply_status(void)
+{
+    reply_board();
+    char buf[320];
+    for (unsigned i = 0U; i < 2U; ++i) {
+        axis_telem_t a;
+        snapshot_axis(i, &a);
+        const volatile as5600_diag_t *ed = &g_as5600_diag[i];
+        (void)snprintf(buf, sizeof(buf),
+            "M%u st=%s flt=%s mode=%s brg=%u z=%lu/%lu pk=%lumA id=%ld iq=%ld(ref=%ld) "
+            "vd=%ld vq=%ld rpm=%ld.%ld(ref=%ld.%ld) pos=%ld.%02lddeg(ref=%ld.%02ld) "
+            "enc=%lu(ok=%u,cal=%u,dir=%ld,z0=%ld,err=%ld.%02ld) "
+            "i2c(p=%u,st=0x%02X,agc=%u,mag=%u,ok=%lu,fail=%lu) cyc=%lu\r\n",
+            i + 1U, foc_state_name(a.state), foc_fault_name(a.fault), foc_mode_name(a.mode),
+            (unsigned)a.bridge_on, (unsigned long)a.zero_u, (unsigned long)a.zero_v,
+            (unsigned long)a.peak_ma, (long)a.id_ma, (long)a.iq_ma, (long)a.iq_ref_ma,
+            (long)a.vd_mv, (long)a.vq_mv,
+            (long)(a.rpm_c10 / 10), (long)labs((long)(a.rpm_c10 % 10)),
+            (long)(a.rpm_ref_c10 / 10), (long)labs((long)(a.rpm_ref_c10 % 10)),
+            (long)(a.pos_cdeg / 100), (long)labs((long)(a.pos_cdeg % 100)),
+            (long)(a.pos_ref_cdeg / 100), (long)labs((long)(a.pos_ref_cdeg % 100)),
+            (unsigned long)a.enc_raw, (unsigned)a.enc_valid, (unsigned)a.enc_cal,
+            (long)a.enc_dir, (long)a.enc_zero_mrad,
+            (long)(a.cal_err_cdeg / 100), (long)labs((long)(a.cal_err_cdeg % 100)),
+            (unsigned)ed->present, (unsigned)ed->status, (unsigned)ed->agc,
+            (unsigned)ed->magnitude, (unsigned long)ed->ok, (unsigned long)ed->fail,
+            (unsigned long)a.max_cycles);
+        (void)bsp_uart_puts(buf);
+    }
+}
+
+static void reply_params(unsigned i)
+{
+    const foc_config_t  *c = &g_drv[i].foc.cfg;
+    const foc_command_t *m = &g_drv[i].foc.cmd;
+    char buf[320];
+    (void)snprintf(buf, sizeof(buf),
+        "PARAMS M%u mode=%s sensor=%s pp=%u rs=%.3f ls_mh=%.3f flux_mwb=%.3f "
+        "curmode=%s curbw=%.1f curkp=%.4f curki=%.1f spdkp=%.5f spdki=%.4f "
+        "poskp=%.2f poskd=%.4f posmax=%.1f accel=%.0f pllbw=%.1f lpf=%.1f lag=%.0f "
+        "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f ff=%u openvq=%.2f openrpm=%.1f\r\n",
+        i + 1U, foc_mode_name((uint32_t)m->mode), sensor_type_name(c->sensor_type),
+        (unsigned)c->pole_pairs, (double)c->rs_ohm, (double)(c->ls_h * 1000.0f),
+        (double)(c->flux_wb * 1000.0f),
+        (c->cur_loop_mode == (uint8_t)CUR_LOOP_EXPLICIT) ? "PI" : "IMC",
+        (double)c->cur_bw_hz, (double)c->cur_kp, (double)c->cur_ki,
+        (double)c->spd_kp, (double)c->spd_ki,
+        (double)c->pos_kp, (double)c->pos_kd, (double)c->pos_max_rpm,
+        (double)c->accel_rpm_s, (double)c->pll_bw_hz, (double)c->spd_lpf_hz,
+        (double)c->enc_lag_us, (double)c->iq_limit_a, (double)c->vlim_v,
+        (unsigned long)c->ocp_ma, (double)c->cal_current_a, (unsigned)c->ff_enable,
+        (double)m->open_vq_v, (double)m->open_rpm);
+    (void)bsp_uart_puts(buf);
+}
+
+static void reply_can_show(void)
+{
+    can_proto_cfg_t cfg;
+    can_proto_stats_t st;
+    proto_can_get_cfg(&cfg);
+    proto_can_get_stats(&st);
+    char buf[320];
+    (void)snprintf(buf, sizeof(buf),
+        "CAN baud=%lu ready=%u auth=%u lb=%u bo=%u stb=%u upload_ms=%u pos=%s tout_ms=%lu "
+        "M1(rx=0x%03X,tx=0x%03X,cmds=%lu) M2(rx=0x%03X,tx=0x%03X,cmds=%lu) "
+        "rx=%lu tx=%lu ovf=%lu drop=%lu rej=%lu tout=%lu tec=%u rec=%u err=%u\r\n",
+        (unsigned long)cfg.baud_kbps, (unsigned)st.hw.ready, (unsigned)cfg.motion_enabled,
+        (unsigned)st.hw.loopback, (unsigned)st.hw.bus_off, (unsigned)st.hw.stb_level,
+        (unsigned)cfg.upload_period_ms, cfg.pos_multi ? "MULTI" : "SINGLE",
+        (unsigned long)cfg.timeout_ms,
+        (unsigned)cfg.axis[0].rx_id, (unsigned)cfg.axis[0].master_id, (unsigned long)st.axis_cmds[0],
+        (unsigned)cfg.axis[1].rx_id, (unsigned)cfg.axis[1].master_id, (unsigned long)st.axis_cmds[1],
+        (unsigned long)st.hw.rx_frames, (unsigned long)st.hw.tx_frames,
+        (unsigned long)st.hw.rx_ovf, (unsigned long)st.hw.tx_drop,
+        (unsigned long)st.rejected, (unsigned long)st.timeouts,
+        (unsigned)st.hw.tec, (unsigned)st.hw.rec, (unsigned)st.hw.err_type);
+    (void)bsp_uart_puts(buf);
+    (void)snprintf(buf, sizeof(buf),
+        "CANRANGE P=%.2f V=%.2f KP=%.3f KD=%.4f T=%.4f\r\n",
+        (double)cfg.range.p_max, (double)cfg.range.v_max,
+        (double)cfg.range.kp_max, (double)cfg.range.kd_max, (double)cfg.range.t_max);
+    (void)bsp_uart_puts(buf);
+}
+
+static void handle_can_cli(const char *arg)
+{
+    char reply[160];
+    arg = skip_ws(arg);
+    if ((arg[0] == '\0') || (strcmp(arg, "SHOW") == 0)) {
+        reply_can_show();
+    } else if (strcmp(arg, "LOOPBACK") == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        uint32_t ok = 0U; float err = 0.0f;
+        const bool pass = proto_can_loopback_selftest(&ok, &err);
+        (void)snprintf(reply, sizeof(reply), "%s CAN_LOOPBACK rx=%lu/2 err=%.6f\r\n",
+                       pass ? "OK" : "ERR", (unsigned long)ok, (double)err);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(arg, "MODE ", 5U) == 0) {
+        const char *m = skip_ws(arg + 5);
+        if (strcmp(m, "ENABLE") == 0) {
+            if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+            proto_can_set_authority(true);
+            (void)bsp_uart_puts("OK CAN AUTH=ENABLE\r\n");
+        } else if (strcmp(m, "DISABLE") == 0) {
+            g_drv[0].pending = PENDING_STOP;
+            g_drv[1].pending = PENDING_STOP;
+            proto_can_set_authority(false);
+            (void)bsp_uart_puts("OK CAN AUTH=DISABLE\r\n");
+        } else {
+            (void)bsp_uart_puts("ERR CAN MODE <ENABLE|DISABLE>\r\n");
+        }
+    } else if (strncmp(arg, "BAUD ", 5U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const uint32_t b = (uint32_t)strtoul(arg + 5, NULL, 10);
+        if (!proto_can_reconfig_baud(b, false)) {
+            (void)bsp_uart_puts("ERR CAN BAUD <125|250|500|1000>\r\n");
+            return;
+        }
+        (void)snprintf(reply, sizeof(reply), "OK CAN BAUD=%lu\r\n", (unsigned long)b);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(arg, "ID ", 3U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = arg + 3;
+        char *ep = NULL;
+        const unsigned ax = (unsigned)strtoul(p, &ep, 10);
+        const uint32_t rx = (ep != NULL) ? (uint32_t)strtoul(ep, &ep, 0) : 0U;
+        const uint32_t tx = (ep != NULL) ? (uint32_t)strtoul(ep, NULL, 0) : 0U;
+        if ((ax < 1U) || (ax > 2U) || (rx > 0x7FFU) || (tx > 0x7FFU) || (rx == tx)) {
+            (void)bsp_uart_puts("ERR CAN ID <1|2> <rx_id> <master_id>\r\n");
+            return;
+        }
+        proto_can_set_ids(ax - 1U, (uint16_t)rx, (uint16_t)tx);
+        (void)snprintf(reply, sizeof(reply), "OK CAN ID M%u rx=0x%03X master=0x%03X\r\n",
+                       ax, (unsigned)rx, (unsigned)tx);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(arg, "UPLOAD ", 7U) == 0) {
+        const uint32_t ms = (uint32_t)strtoul(arg + 7, NULL, 10);
+        if (ms > 5000U) { (void)bsp_uart_puts("ERR CAN UPLOAD <0|5..5000>\r\n"); return; }
+        proto_can_set_upload((uint16_t)ms);
+        (void)snprintf(reply, sizeof(reply), "OK CAN UPLOAD=%lums\r\n", (unsigned long)ms);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(arg, "POS ", 4U) == 0) {
+        const char *m = skip_ws(arg + 4);
+        if (strcmp(m, "SINGLE") == 0)      { proto_can_set_pos_multi(false); (void)bsp_uart_puts("OK CAN POS=SINGLE\r\n"); }
+        else if (strcmp(m, "MULTI") == 0)  { proto_can_set_pos_multi(true);  (void)bsp_uart_puts("OK CAN POS=MULTI\r\n"); }
+        else                               { (void)bsp_uart_puts("ERR CAN POS <SINGLE|MULTI>\r\n"); }
+    } else if (strncmp(arg, "PRESET ", 7U) == 0) {
+        const char *m = skip_ws(arg + 7);
+        if (strcmp(m, "2208") == 0)     { proto_can_set_preset(false); (void)bsp_uart_puts("OK CAN PRESET=2208\r\n"); }
+        else if (strcmp(m, "STD") == 0) { proto_can_set_preset(true);  (void)bsp_uart_puts("OK CAN PRESET=STD\r\n"); }
+        else                            { (void)bsp_uart_puts("ERR CAN PRESET <2208|STD>\r\n"); }
+    } else if (strncmp(arg, "TIMEOUT ", 8U) == 0) {
+        const uint32_t ms = (uint32_t)strtoul(arg + 8, NULL, 10);
+        proto_can_set_timeout(ms);
+        (void)snprintf(reply, sizeof(reply), "OK CAN TIMEOUT=%lums\r\n", (unsigned long)ms);
+        (void)bsp_uart_puts(reply);
+    } else if (strcmp(arg, "FEEDBACK") == 0) {
+        (void)proto_can_send_feedback(0U);
+        (void)proto_can_send_feedback(1U);
+        (void)bsp_uart_puts("OK CAN FEEDBACK SENT\r\n");
+    } else {
+        (void)bsp_uart_puts("ERR CAN <SHOW|MODE|BAUD|ID|UPLOAD|POS|PRESET|TIMEOUT|FEEDBACK|LOOPBACK>\r\n");
+    }
+}
+
+static void handle_tune_cli(const char *arg)
+{
+    char reply[160];
+    const char *p = arg;
+    const uint32_t mask = parse_axis_mask(&p);
+    p = skip_ws(p);
+    if (mask == 0U) { (void)bsp_uart_puts("ERR TUNE <1|2|ALL> <CUR|CURPI|SPD|POS|OBS> ...\r\n"); return; }
+
+    if (strncmp(p, "CUR ", 4U) == 0) {
+        const float bw = strtof(p + 4, NULL);
+        if ((bw < 20.0f) || (bw > 1000.0f)) { (void)bsp_uart_puts("ERR CUR BW [20..1000]\r\n"); return; }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.cur_loop_mode = (uint8_t)CUR_LOOP_IMC;
+                g_drv[i].foc.cfg.cur_bw_hz     = bw;
+                foc_config_sync_imc_gains(&g_drv[i].foc.cfg);
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK TUNE CUR IMC bw=%.1fHz\r\n", (double)bw);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(p, "CURPI ", 6U) == 0) {
+        char *ep = NULL;
+        const float kp = strtof(p + 6, &ep);
+        const float ki = (ep != NULL) ? strtof(ep, NULL) : -1.0f;
+        if ((kp < 0.01f) || (kp > 100.0f) || (ki < 0.0f) || (ki > 50000.0f)) {
+            (void)bsp_uart_puts("ERR TUNE <m> CURPI <kp> <ki>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.cur_loop_mode = (uint8_t)CUR_LOOP_EXPLICIT;
+                g_drv[i].foc.cfg.cur_kp        = kp;
+                g_drv[i].foc.cfg.cur_ki        = ki;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK TUNE CUR PI kp=%.4f ki=%.1f\r\n", (double)kp, (double)ki);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(p, "SPD ", 4U) == 0) {
+        char *ep = NULL;
+        const float kp  = strtof(p + 4, &ep);
+        const float ki  = (ep != NULL) ? strtof(ep, &ep) : -1.0f;
+        const float acc = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : -1.0f;
+        if ((kp < 0.0f) || (kp > 5.0f) || (ki < 0.0f) || (ki > 500.0f)) {
+            (void)bsp_uart_puts("ERR TUNE <m> SPD <kp> <ki> [accel_rpm_s]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.spd_kp = kp;
+                g_drv[i].foc.cfg.spd_ki = ki;
+                if ((acc >= 10.0f) && (acc <= 50000.0f)) { g_drv[i].foc.cfg.accel_rpm_s = acc; }
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK TUNE SPD kp=%.5f ki=%.4f\r\n", (double)kp, (double)ki);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(p, "POS ", 4U) == 0) {
+        char *ep = NULL;
+        const float kp   = strtof(p + 4, &ep);
+        const float kd   = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float vmax = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : -1.0f;
+        if ((kp < 0.0f) || (kp > 500.0f) || (kd < 0.0f) || (kd > 50.0f)) {
+            (void)bsp_uart_puts("ERR TUNE <m> POS <kp> <kd> [max_rpm]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.pos_kp = kp;
+                g_drv[i].foc.cfg.pos_kd = kd;
+                if ((vmax >= 5.0f) && (vmax <= FOC_MAX_CMD_RPM)) { g_drv[i].foc.cfg.pos_max_rpm = vmax; }
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK TUNE POS kp=%.2f kd=%.4f\r\n", (double)kp, (double)kd);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(p, "OBS ", 4U) == 0) {
+        char *ep = NULL;
+        const float pll = strtof(p + 4, &ep);
+        const float lpf = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float lag = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : -1.0f;
+        if ((pll < 5.0f) || (pll > 250.0f) || (lpf < 5.0f) || (lpf > 350.0f)) {
+            (void)bsp_uart_puts("ERR TUNE <m> OBS <pll_bw> <spd_lpf> [lag_us]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.pll_bw_hz  = pll;
+                g_drv[i].foc.cfg.spd_lpf_hz = lpf;
+                if ((lag >= 0.0f) && (lag <= 1500.0f)) { g_drv[i].foc.cfg.enc_lag_us = lag; }
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK TUNE OBS pll=%.1f lpf=%.1f\r\n", (double)pll, (double)lpf);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(p, "FF ", 3U) == 0) {
+        const uint32_t en = (uint32_t)strtoul(p + 3, NULL, 10);
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].foc.cfg.ff_enable = (en != 0U) ? 1U : 0U; }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK TUNE FF=%u\r\n", (en != 0U) ? 1U : 0U);
+        (void)bsp_uart_puts(reply);
+    } else {
+        (void)bsp_uart_puts("ERR TUNE <m> <CUR|CURPI|SPD|POS|OBS|FF>\r\n");
+    }
+}
+
+static void handle_cli(char *cmd, uint32_t now_ms)
+{
+    str_toupper(cmd);
+    const char *s = skip_ws(cmd);
+    if (*s == '\0') { return; }
+
+    char reply[192];
+
+    if (strcmp(s, "PING") == 0) {
+        (void)snprintf(reply, sizeof(reply), "PONG %s proto=%s hw=%s\r\n",
+                       CMFOC_RELEASE_TAG, CMFOC_PROTO_VER_STR, CMFOC_HW_REV_STR);
+        (void)bsp_uart_puts(reply);
+    } else if (strcmp(s, "VERSION") == 0) {
+        reply_version();
+    } else if (strcmp(s, "BOARD") == 0) {
+        reply_board();
+    } else if (strcmp(s, "STATUS") == 0) {
+        reply_status();
+    } else if (strncmp(s, "PARAMS", 6U) == 0) {
+        const char *p = s + 6;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        if (mask & 1U) { reply_params(0U); }
+        if (mask & 2U) { reply_params(1U); }
+    } else if (strcmp(s, "ENCDIAG") == 0) {
+        for (unsigned i = 0U; i < 2U; ++i) {
+            (void)enc_as5600_read_diag(i);
+            const volatile as5600_diag_t *ed = &g_as5600_diag[i];
+            (void)snprintf(reply, sizeof(reply),
+                "ENCDIAG M%u present=%u conf=0x%04X status=0x%02X agc=%u mag=%u ok=%lu fail=%lu rst=%lu clr=%lu\r\n",
+                i + 1U, (unsigned)ed->present, (unsigned)ed->conf, (unsigned)ed->status,
+                (unsigned)ed->agc, (unsigned)ed->magnitude,
+                (unsigned long)ed->ok, (unsigned long)ed->fail,
+                (unsigned long)ed->restarts, (unsigned long)ed->bus_clears);
+            (void)bsp_uart_puts(reply);
+        }
+    } else if (strncmp(s, "TELEM ", 6U) == 0) {
+        const char *p = skip_ws(s + 6);
+        if (strcmp(p, "OFF") == 0) {
+            g_telem_mode = TELEM_OFF;
+            (void)bsp_uart_puts("OK TELEM OFF\r\n");
+        } else if ((strncmp(p, "BIN", 3U) == 0) || (strncmp(p, "CSV", 3U) == 0)) {
+            const telem_mode_t m = (p[0] == 'B') ? TELEM_BIN : TELEM_CSV;
+            const char *hp = skip_ws(p + 3);
+            uint32_t hz = (*hp != '\0') ? (uint32_t)strtoul(hp, NULL, 10) : 200U;
+            if (hz < 5U)    { hz = 5U; }
+            if (hz > 1000U) { hz = 1000U; }
+            if ((m == TELEM_CSV) && (hz > 250U)) { hz = 250U; }
+            g_telem_hz      = hz;
+            g_telem_mode    = m;
+            g_last_telem_t1 = bsp_timer1_ticks();
+            (void)snprintf(reply, sizeof(reply), "OK TELEM %s %luHz\r\n",
+                           (m == TELEM_BIN) ? "BIN" : "CSV", (unsigned long)hz);
+            (void)bsp_uart_puts(reply);
+        } else {
+            (void)bsp_uart_puts("ERR TELEM <OFF|BIN|CSV> [hz]\r\n");
+        }
+    } else if (strncmp(s, "KEEP", 4U) == 0) {
+        const char *p = skip_ws(s + 4);
+        if (strcmp(p, "OFF") == 0) {
+            g_keep_armed = false;
+            (void)bsp_uart_puts("OK KEEP OFF\r\n");
+        } else {
+            if (*p != '\0') {
+                const uint32_t ms = (uint32_t)strtoul(p, NULL, 10);
+                if (ms >= 200U && ms <= 30000U) { g_keep_timeout_ms = ms; }
+            }
+            g_keep_armed   = true;
+            g_last_keep_ms = now_ms;
+            (void)bsp_uart_puts("OK KEEP\r\n");
+        }
+    } else if (strncmp(s, "STOP", 4U) == 0) {
+        const char *p = s + 4;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].pending = PENDING_STOP; }
+        }
+        /* Serial STOP safely revokes CAN motion authority (queries still work) */
+        if (mask == 3U) { proto_can_set_authority(false); }
+        (void)snprintf(reply, sizeof(reply), "OK STOP mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "CLEAR", 5U) == 0) {
+        const char *p = s + 5;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].pending = PENDING_CLEAR; }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK CLEAR mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "START ", 6U) == 0) {
+        const char *p = s + 6;
+        const uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { (void)bsp_uart_puts("ERR START <1|2|ALL>\r\n"); return; }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (!(mask & (1U << i))) { continue; }
+            if (g_board.ax[i].state != AXIS_READY) {
+                (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_READY(%s)\r\n",
+                               i + 1U, foc_state_name(g_board.ax[i].state));
+                (void)bsp_uart_puts(reply);
+                return;
+            }
+            const ctrl_mode_t m = g_drv[i].foc.cmd.mode;
+            if ((m != MODE_OPEN) && (m != MODE_OFF) && (!g_drv[i].foc.obs.calibrated)) {
+                (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_CALIBRATED (run CAL %u)\r\n",
+                               i + 1U, i + 1U);
+                (void)bsp_uart_puts(reply);
+                return;
+            }
+        }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].pending = PENDING_START; }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK START mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "MODE ", 5U) == 0) {
+        const char *p = s + 5;
+        const uint32_t mask = parse_axis_mask(&p);
+        p = skip_ws(p);
+        if (mask == 0U) { (void)bsp_uart_puts("ERR MODE <1|2|ALL> <OFF|OPEN|TORQUE|SPEED|POS|MIT>\r\n"); return; }
+        ctrl_mode_t nm = MODE_OFF;
+        if      (strcmp(p, "OFF") == 0)    { nm = MODE_OFF; }
+        else if (strcmp(p, "OPEN") == 0)   { nm = MODE_OPEN; }
+        else if (strcmp(p, "TORQUE") == 0) { nm = MODE_TORQUE; }
+        else if (strcmp(p, "SPEED") == 0)  { nm = MODE_SPEED; }
+        else if (strcmp(p, "POS") == 0)    { nm = MODE_POS; }
+        else if (strcmp(p, "MIT") == 0)    { nm = MODE_MIT; }
+        else { (void)bsp_uart_puts("ERR MODE <OFF|OPEN|TORQUE|SPEED|POS|MIT>\r\n"); return; }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if ((mask & (1U << i)) && (g_board.ax[i].bridge_on != 0U) &&
+                ((nm == MODE_OPEN) || (g_drv[i].foc.cmd.mode == MODE_OPEN))) {
+                (void)bsp_uart_puts("ERR STOP_BEFORE_OPEN_SWITCH\r\n");
+                return;
+            }
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cmd.mode = nm;
+                if (nm == MODE_POS) {
+                    g_drv[i].foc.cmd.target_pos_deg = (float)foc_observer_pos_deg_rel(&g_drv[i].foc.obs);
+                }
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK MODE=%s mask=%lu\r\n", foc_mode_name((uint32_t)nm), (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "OPEN ", 5U) == 0) {
+        const char *p = s + 5;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const float vq  = strtof(p, &ep);
+        const float rpm = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float vd  = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : 0.0f;
+        if ((mask == 0U) || (fabsf(vq) > 6.0f) || (fabsf(vd) > 6.0f) || (fabsf(rpm) > 300.0f)) {
+            (void)bsp_uart_puts("ERR OPEN <1|2|ALL> <vq_V[-6..6]> <rpm[-300..300]> [vd_V]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cmd.open_vq_v = vq;
+                g_drv[i].foc.cmd.open_vd_v = vd;
+                g_drv[i].foc.cmd.open_rpm  = rpm;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK OPEN vq=%.2fV vd=%.2fV rpm=%.1f\r\n",
+                       (double)vq, (double)vd, (double)rpm);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "IQ ", 3U) == 0) {
+        const char *p = s + 3;
+        const uint32_t mask = parse_axis_mask(&p);
+        const float iq = strtof(p, NULL);
+        if ((mask == 0U) || (fabsf(iq) > BSP_HARD_IQ_LIM_A)) {
+            (void)bsp_uart_puts("ERR IQ <1|2|ALL> <amps>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cmd.mode        = MODE_TORQUE;
+                g_drv[i].foc.cmd.target_iq_a = iq;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK IQ=%.3fA mask=%lu\r\n", (double)iq, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "RPM ", 4U) == 0) {
+        const char *p = s + 4;
+        const uint32_t mask = parse_axis_mask(&p);
+        const float rpm = strtof(p, NULL);
+        if ((mask == 0U) || (fabsf(rpm) > FOC_MAX_CMD_RPM)) {
+            (void)bsp_uart_puts("ERR RPM <1|2|ALL> <rpm>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cmd.mode       = MODE_SPEED;
+                g_drv[i].foc.cmd.target_rpm = rpm;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK RPM=%.1f mask=%lu\r\n", (double)rpm, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "POS ", 4U) == 0) {
+        const char *p = s + 4;
+        const uint32_t mask = parse_axis_mask(&p);
+        const float deg = strtof(p, NULL);
+        if (mask == 0U) { (void)bsp_uart_puts("ERR POS <1|2|ALL> <deg>\r\n"); return; }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cmd.mode           = MODE_POS;
+                g_drv[i].foc.cmd.target_pos_deg = deg;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK POS=%.2fdeg mask=%lu\r\n", (double)deg, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "ZERO", 4U) == 0) {
+        const char *p = s + 4;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                foc_observer_zero_position(&g_drv[i].foc.obs);
+                g_drv[i].foc.cmd.target_pos_deg = 0.0f;
+                g_drv[i].foc.cmd.mit_p_des      = 0.0f;
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK ZERO mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "MIT ", 4U) == 0) {
+        const char *p = s + 4;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const float pdes = strtof(p, &ep);
+        const float vdes = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float kp   = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float kd   = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float tff  = (ep != NULL) ? strtof(ep, NULL) : 0.0f;
+        if ((mask == 0U) || (kp < 0.0f) || (kd < 0.0f)) {
+            (void)bsp_uart_puts("ERR MIT <1|2|ALL> <p_rad> <v_rads> <kp> <kd> <tff>\r\n");
+            return;
+        }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { can_cb_mit_cmd(i, pdes, vdes, kp, kd, tff); }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK MIT p=%.3f v=%.2f kp=%.3f kd=%.4f t=%.4f\r\n",
+                       (double)pdes, (double)vdes, (double)kp, (double)kd, (double)tff);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "CAL ", 4U) == 0) {
+        const char *p = s + 4;
+        const uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { (void)bsp_uart_puts("ERR CAL <1|2|ALL>\r\n"); return; }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if ((mask & (1U << i)) && (g_board.ax[i].state != AXIS_READY)) {
+                (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_READY\r\n", i + 1U);
+                (void)bsp_uart_puts(reply);
+                return;
+            }
+            if ((mask & (1U << i)) && (!g_drv[i].foc.obs.valid)) {
+                (void)snprintf(reply, sizeof(reply), "ERR M%u NO_ENCODER\r\n", i + 1U);
+                (void)bsp_uart_puts(reply);
+                return;
+            }
+        }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].pending = PENDING_ALIGN; }
+        }
+        (void)snprintf(reply, sizeof(reply), "OK CAL STARTED mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "MOTOR ", 6U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = s + 6;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const unsigned pp   = (unsigned)strtoul(p, &ep, 10);
+        const float rs      = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float ls_mh   = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float fl_mwb  = (ep != NULL) ? strtof(ep, NULL) : 0.0f;
+        if ((mask == 0U) || (pp < 1U) || (pp > 64U) || (rs < 0.02f) || (rs > 200.0f) ||
+            (ls_mh < 0.005f) || (ls_mh > 500.0f) || (fl_mwb < 0.1f) || (fl_mwb > 500.0f)) {
+            (void)bsp_uart_puts("ERR MOTOR <1|2|ALL> <pp> <Rs_ohm> <Ls_mH> <flux_mWb>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                foc_config_t *c = &g_drv[i].foc.cfg;
+                c->pole_pairs = (uint8_t)pp;
+                c->rs_ohm     = rs;
+                c->ls_h       = ls_mh * 1e-3f;
+                c->flux_wb    = fl_mwb * 1e-3f;
+                if (c->cur_loop_mode == (uint8_t)CUR_LOOP_IMC) { foc_config_sync_imc_gains(c); }
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK MOTOR pp=%u Rs=%.3f Ls=%.3fmH Flux=%.3fmWb\r\n",
+                       pp, (double)rs, (double)ls_mh, (double)fl_mwb);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "SENSOR ", 7U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = s + 7;
+        const uint32_t mask = parse_axis_mask(&p);
+        p = skip_ws(p);
+        if (mask == 0U) { (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <AS5600|SPI|ABZ|SENSORLESS>\r\n"); return; }
+        if (strcmp(p, "AS5600") == 0) {
+            for (unsigned i = 0U; i < 2U; ++i) {
+                if (mask & (1U << i)) { g_drv[i].foc.cfg.sensor_type = (uint8_t)SENSOR_AS5600_I2C; }
+            }
+            (void)bsp_uart_puts("OK SENSOR=AS5600\r\n");
+        } else if ((strcmp(p, "SPI") == 0) || (strcmp(p, "ABZ") == 0) || (strcmp(p, "SENSORLESS") == 0)) {
+            (void)snprintf(reply, sizeof(reply), "ERR SENSOR_%s_PLANNED_PHASE4\r\n", p);
+            (void)bsp_uart_puts(reply);
+        } else {
+            (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <AS5600|SPI|ABZ|SENSORLESS>\r\n");
+        }
+    } else if (strncmp(s, "LIMIT ", 6U) == 0) {
+        const char *p = s + 6;
+        const uint32_t mask = parse_axis_mask(&p);
+        char *ep = NULL;
+        const float iq   = strtof(p, &ep);
+        const float vl   = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, &ep) : -1.0f;
+        const uint32_t o = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? (uint32_t)strtoul(ep, &ep, 10) : 0U;
+        const float cala = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : -1.0f;
+        if ((mask == 0U) || (iq < 0.05f) || (iq > BSP_HARD_IQ_LIM_A)) {
+            (void)bsp_uart_puts("ERR LIMIT <1|2|ALL> <iq_A> [vlim_V] [ocp_mA] [cal_A]\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.iq_limit_a = iq;
+                if ((vl >= 1.0f) && (vl <= BSP_HARD_VLIM_V)) { g_drv[i].foc.cfg.vlim_v = vl; }
+                if ((o >= 300U) && (o <= BSP_HARD_OCP_MA))   { g_drv[i].foc.cfg.ocp_ma = o; }
+                if ((cala >= 0.15f) && (cala <= BSP_HARD_CAL_A)) { g_drv[i].foc.cfg.cal_current_a = cala; }
+            }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK LIMIT iq=%.2fA mask=%lu\r\n", (double)iq, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "TUNE ", 5U) == 0) {
+        handle_tune_cli(s + 5);
+    } else if (strncmp(s, "DEFAULTS", 8U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return; }
+        const char *p = s + 8;
+        uint32_t mask = parse_axis_mask(&p);
+        if (mask == 0U) { mask = 3U; }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { foc_config_set_defaults(&g_drv[i].foc.cfg); }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK DEFAULTS mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if (strcmp(s, "SAVE") == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_SAVE\r\n"); return; }
+        can_proto_cfg_t ccfg;
+        proto_can_get_cfg(&ccfg);
+        uint32_t err = 0U;
+        bsp_pwm_adc_suspend_for_nvm();
+        const bool ok = flash_store_save(&g_drv[0].foc, &g_drv[1].foc, &ccfg, &err);
+        bsp_pwm_adc_resume_after_nvm();
+        bsp_delay_ms(2U);
+        g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
+        g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
+        if (ok) {
+            g_flash_loaded = true;
+            flash_store_info_t fi;
+            flash_store_get_info(&fi);
+            (void)snprintf(reply, sizeof(reply), "OK SAVED addr=0x%08lX saves=%lu\r\n",
+                           (unsigned long)FLASH_STORE_CFG_ADDR, (unsigned long)fi.save_count);
+            (void)bsp_uart_puts(reply);
+        } else {
+            (void)snprintf(reply, sizeof(reply), "ERR SAVE_FAIL code=0x%lX\r\n", (unsigned long)err);
+            (void)bsp_uart_puts(reply);
+        }
+    } else if (strcmp(s, "LOAD") == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_LOAD\r\n"); return; }
+        can_proto_cfg_t ccfg;
+        proto_can_get_cfg(&ccfg);
+        if (flash_store_load(&g_drv[0].foc, &g_board.ax[0], &g_drv[1].foc, &g_board.ax[1], &ccfg)) {
+            g_flash_loaded = true;
+            (void)bsp_uart_puts("OK LOADED FLASH\r\n");
+        } else {
+            (void)bsp_uart_puts("ERR FLASH_EMPTY_OR_INVALID\r\n");
+        }
+    } else if (strcmp(s, "ERASE") == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_ERASE\r\n"); return; }
+        uint32_t err = 0U;
+        bsp_pwm_adc_suspend_for_nvm();
+        const bool ok = flash_store_erase(&err);
+        bsp_pwm_adc_resume_after_nvm();
+        bsp_delay_ms(2U);
+        g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
+        g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
+        if (ok) {
+            g_flash_loaded = false;
+            (void)bsp_uart_puts("OK FLASH_ERASED\r\n");
+        } else {
+            (void)snprintf(reply, sizeof(reply), "ERR ERASE_FAIL code=0x%lX\r\n", (unsigned long)err);
+            (void)bsp_uart_puts(reply);
+        }
+    } else if ((strcmp(s, "CAN") == 0) || (strncmp(s, "CAN ", 4U) == 0)) {
+        handle_can_cli((s[3] == '\0') ? "" : (s + 4));
+    } else if (strcmp(s, "HELP") == 0) {
+        (void)bsp_uart_puts(
+            "CMFOC_Prog1.0 Commands (v1.0, 1500000 baud):\r\n"
+            "  PING | VERSION | BOARD | STATUS | PARAMS [1|2|ALL] | ENCDIAG | HELP\r\n"
+            "  TELEM <OFF|BIN|CSV> [hz] | KEEP [ms|OFF]\r\n"
+            "  MODE <m> <OFF|OPEN|TORQUE|SPEED|POS|MIT> | START <m> | STOP [m] | CLEAR [m] | ZERO [m]\r\n"
+            "  OPEN <m> <vq_V> <rpm> [vd_V] | IQ <m> <A> | RPM <m> <rpm> | POS <m> <deg> | MIT <m> <p> <v> <kp> <kd> <t>\r\n"
+            "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS>\r\n"
+            "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
+            "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
+            "  CAN <SHOW|MODE|BAUD|ID|UPLOAD|POS|PRESET|TIMEOUT|FEEDBACK|LOOPBACK>\r\n");
+    } else {
+        (void)bsp_uart_puts("ERR UNKNOWN (try HELP)\r\n");
+    }
+}
+
+/* ========================= Main Entry & Scheduler ========================= */
+
+int main(void)
+{
+    bsp_board_early_init();
+
+    foc_axis_init(&g_drv[0].foc);
+    foc_axis_init(&g_drv[1].foc);
+
+    can_proto_cfg_t can_cfg;
+    proto_can_set_defaults(&can_cfg);
+
+    g_flash_loaded = flash_store_load(&g_drv[0].foc, &g_board.ax[0],
+                                      &g_drv[1].foc, &g_board.ax[1],
+                                      &can_cfg);
+
+    uint32_t reset_flags = 0U;
+    if (!bsp_board_clock_and_timers_init(&reset_flags)) {
+        trip_both(FAULT_CLOCK);
+        for (;;) { __WFI(); }
+    }
+    g_board.reset_flags = reset_flags;
+
+    bsp_pwm_adc_init(on_adc_axis_20k);
+    enc_as5600_init();
+    bsp_uart_init(BSP_UART_DEFAULT_BAUD);
+
+    {
+        const can_proto_cb_t cb = {
+            .on_enable      = can_cb_enable,
+            .on_disable     = can_cb_disable,
+            .on_zero_pos    = can_cb_zero_pos,
+            .on_clear_fault = can_cb_clear_fault,
+            .on_set_mode    = can_cb_set_mode,
+            .on_set_target  = can_cb_set_target,
+            .on_mit_cmd     = can_cb_mit_cmd,
+            .on_timeout     = can_cb_timeout,
+            .get_fb         = can_cb_get_fb,
+            .is_bridge_on   = can_cb_is_bridge_on
+        };
+        (void)proto_can_init(&can_cfg, &cb);
+    }
+
+    if ((reset_flags & RCU_RSTSCK_FWDGTRSTF) != 0U) {
+        trip_both(FAULT_ADC_TIMEOUT);
+    }
+
+    if (!bsp_board_watchdog_init()) {
+        trip_both(FAULT_ADC_TIMEOUT);
+        for (;;) { __WFI(); }
+    }
+
+    bsp_pwm_start_interleaved();
+    bsp_delay_ms(5U);
+
+    (void)bsp_uart_puts("\r\n" CMFOC_RELEASE_TAG " (" CMFOC_HW_REV_STR ", proto v" CMFOC_PROTO_VER_STR ", 1.5Mbps) Ready\r\n");
+    if (g_flash_loaded) {
+        char fmsg[128];
+        (void)snprintf(fmsg, sizeof(fmsg), "EVENT FLASH_LOADED M1(cal=%u) M2(cal=%u)\r\n",
+                       (unsigned)g_board.ax[0].enc_cal, (unsigned)g_board.ax[1].enc_cal);
+        (void)bsp_uart_puts(fmsg);
+    }
+
+    const uint32_t outer_period_t1 = BSP_TIMER1_HZ / BSP_OUTER_HZ; /* 30000 ticks = 500 us */
+    uint32_t last_enc_t1  = bsp_timer1_ticks();
+    uint32_t last_sup_ms  = bsp_millis();
+    uint32_t last_temp_ms = bsp_millis();
+    char cmd_buf[160];
+
+    for (;;) {
+        /* 1. 2 kHz dual AS5600 read + Luenberger observer + outer FOC loops */
+        const uint32_t t1_now = bsp_timer1_ticks();
+        if ((uint32_t)(t1_now - last_enc_t1) >= outer_period_t1) {
+            last_enc_t1 += outer_period_t1;
+            if ((uint32_t)(t1_now - last_enc_t1) > outer_period_t1) {
+                last_enc_t1 = t1_now;
+            }
+            const uint32_t c0 = bsp_dwt_cycles();
+            uint16_t raw[2];
+            bool ok[2];
+            enc_as5600_read_both(raw, ok);
+
+            for (unsigned i = 0U; i < 2U; ++i) {
+                const uint32_t tick   = g_board.ax[i].samples;
+                const bool     active = (g_board.ax[i].bridge_on != 0U);
+                const axis_fault_t f  = foc_axis_step_2k(
+                    &g_drv[i].foc, &g_board.ax[i], raw[i], ok[i], tick, active);
+                if (f != FAULT_NONE) {
+                    __disable_irq();
+                    trip_axis(&g_drv[i], f);
+                    __enable_irq();
+                }
+            }
+            const uint32_t us = bsp_cycles_to_us(bsp_dwt_cycles() - c0);
+            if (us > g_board.enc_loop_us_max) { g_board.enc_loop_us_max = us; }
+        }
+
+        /* 2. Service CAN0 v1.0 protocol & UART CLI */
+        const uint32_t now_ms = bsp_millis();
+        proto_can_poll(now_ms);
+        while (proto_uart_read_line(cmd_buf, sizeof(cmd_buf))) {
+            handle_cli(cmd_buf, now_ms);
+        }
+
+        /* 3. Notify async encoder ALIGN completion */
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (g_drv[i].cal_done_flag != 0U) {
+                g_drv[i].cal_done_flag = 0U;
+                char msg[128];
+                const volatile axis_telem_t *t = &g_board.ax[i];
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT CAL_DONE M%u dir=%ld zero=%.4f err=%ld.%02lddeg\r\n",
+                    i + 1U, (long)t->enc_dir, (double)g_drv[i].foc.obs.elec_zero,
+                    (long)(t->cal_err_cdeg / 100), (long)labs((long)(t->cal_err_cdeg % 100)));
+                (void)bsp_uart_puts(msg);
+            }
+        }
+
+        /* 4. High-rate binary or CSV telemetry stream (TIMER1 sub-ms pacing up to 1 kHz) */
+        if (g_telem_mode != TELEM_OFF) {
+            const uint32_t t1_cur = bsp_timer1_ticks();
+            const uint32_t period = BSP_TIMER1_HZ / ((g_telem_hz > 0U) ? g_telem_hz : 100U);
+            if ((uint32_t)(t1_cur - g_last_telem_t1) >= period) {
+                g_last_telem_t1 += period;
+                if ((uint32_t)(t1_cur - g_last_telem_t1) > period) {
+                    g_last_telem_t1 = t1_cur;
+                }
+                proto_telem_payload_t tp;
+                build_telem_payload(&tp, now_ms);
+                if (g_telem_mode == TELEM_BIN) {
+                    (void)proto_uart_send_bin_telem(&tp);
+                } else {
+                    (void)proto_uart_send_csv_telem(&tp);
+                }
+            }
+        }
+
+        /* 5. Optional host keepalive guard */
+        if (g_keep_armed && ((uint32_t)(now_ms - g_last_keep_ms) >= g_keep_timeout_ms)) {
+            g_keep_armed     = false;
+            g_drv[0].pending = PENDING_STOP;
+            g_drv[1].pending = PENDING_STOP;
+            (void)bsp_uart_puts("EVENT STOP KEEPALIVE_TIMEOUT\r\n");
+        }
+
+        /* 6. 10 Hz NTC conversion & over-temperature protection */
+        if ((uint32_t)(now_ms - last_temp_ms) >= 100U) {
+            last_temp_ms = now_ms;
+            bsp_temp_update_10hz();
+            for (unsigned i = 0U; i < 2U; ++i) {
+                if ((bsp_temp_get_c10(i) > BSP_TEMP_TRIP_C10) && (g_board.ax[i].bridge_on != 0U)) {
+                    g_drv[i].overtemp_ms += 100U;
+                    if (g_drv[i].overtemp_ms >= BSP_TEMP_HOLD_MS) {
+                        __disable_irq();
+                        trip_axis(&g_drv[i], FAULT_OVERTEMP);
+                        __enable_irq();
+                    }
+                } else {
+                    g_drv[i].overtemp_ms = 0U;
+                }
+            }
+        }
+
+        /* 7. 500 Hz supervisor: ADC ISR liveness, hardware watchdog, status LED */
+        const uint32_t sup_now = bsp_millis();
+        if ((uint32_t)(sup_now - last_sup_ms) >= 2U) {
+            last_sup_ms = sup_now;
+            bool any_active = false;
+            bool any_fault  = false;
+            for (unsigned i = 0U; i < 2U; ++i) {
+                const uint32_t s = g_board.ax[i].samples;
+                if ((s == g_drv[i].prev_samples) && (g_board.ax[i].state != AXIS_FAULT)) {
+                    __disable_irq();
+                    trip_axis(&g_drv[i], FAULT_ADC_TIMEOUT);
+                    __enable_irq();
+                }
+                g_drv[i].prev_samples = s;
+                if (g_board.ax[i].bridge_on != 0U)     { any_active = true; }
+                if (g_board.ax[i].state == AXIS_FAULT) { any_fault  = true; }
+            }
+            bsp_board_watchdog_feed();
+
+            /* LED2: fault = fast 6 Hz blink; active = solid ON; ready = 1 Hz heartbeat pulse */
+            const bool led_on = any_fault
+                ? ((sup_now % 160U) < 80U)
+                : (any_active || ((sup_now % 1000U) < 60U));
+            bsp_led_set(led_on);
+        }
+    }
+}

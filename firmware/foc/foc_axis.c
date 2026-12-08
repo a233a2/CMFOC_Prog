@@ -1,0 +1,477 @@
+#include "foc_axis.h"
+
+#include <math.h>
+#include <string.h>
+
+#include "bsp_board.h"
+#include "foc_math.h"
+#include "foc_observer.h"
+
+/* Encoder bidirectional ALIGN profile: ramp -> hold -> fwd 1 rev -> rev 1 rev -> fwd 1 rev */
+#define CAL_RAMP_TICKS      BSP_MS_TO_PWM_TICKS(250U)
+#define CAL_HOLD_TICKS      BSP_MS_TO_PWM_TICKS(300U)
+#define CAL_SWEEP_TICKS     BSP_MS_TO_PWM_TICKS(2100U)
+
+void foc_config_sync_imc_gains(foc_config_t *cfg)
+{
+    const float wc = FOC_TWO_PI * foc_clipf(cfg->cur_bw_hz, 20.0f, 1000.0f);
+    cfg->cur_kp = wc * cfg->ls_h;
+    cfg->cur_ki = wc * cfg->rs_ohm;
+}
+
+float foc_config_kt(const foc_config_t *cfg)
+{
+    const float kt = 1.5f * (float)cfg->pole_pairs * cfg->flux_wb;
+    return (kt > 1e-4f) ? kt : 0.05f;
+}
+
+void foc_config_set_defaults(foc_config_t *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->pole_pairs    = FOC_DEF_POLE_PAIRS;
+    cfg->sensor_type   = (uint8_t)SENSOR_AS5600_I2C;
+    cfg->cur_loop_mode = (uint8_t)CUR_LOOP_IMC;
+    cfg->ff_enable     = 1U;
+    cfg->rs_ohm        = FOC_DEF_RS_OHM;
+    cfg->ls_h          = FOC_DEF_LS_H;
+    cfg->flux_wb       = FOC_DEF_FLUX_WB;
+
+    cfg->cur_bw_hz     = FOC_DEF_CUR_BW_HZ;
+    foc_config_sync_imc_gains(cfg);
+    cfg->spd_kp        = FOC_DEF_SPD_KP;
+    cfg->spd_ki        = FOC_DEF_SPD_KI;
+    cfg->pos_kp        = FOC_DEF_POS_KP;
+    cfg->pos_kd        = FOC_DEF_POS_KD;
+    cfg->pos_max_rpm   = FOC_DEF_POS_MAX_RPM;
+    cfg->accel_rpm_s   = FOC_DEF_ACCEL_RPM_S;
+
+    cfg->pll_bw_hz     = FOC_DEF_PLL_BW_HZ;
+    cfg->spd_lpf_hz    = FOC_DEF_SPD_LPF_HZ;
+    cfg->enc_lag_us    = FOC_DEF_ENC_LAG_US;
+    cfg->cal_current_a = FOC_DEF_CAL_CUR_A;
+
+    cfg->iq_limit_a    = FOC_DEF_IQ_LIM_A;
+    cfg->vlim_v        = FOC_DEF_VLIM_V;
+    cfg->ocp_ma        = FOC_DEF_OCP_MA;
+}
+
+void foc_axis_init(foc_axis_t *ax)
+{
+    memset(ax, 0, sizeof(*ax));
+    foc_config_set_defaults(&ax->cfg);
+    foc_observer_init(&ax->obs);
+
+    ax->cmd.mode      = MODE_SPEED;
+    ax->cmd.open_vq_v = FOC_DEF_OPEN_VQ_V;
+    ax->cmd.open_vd_v = 0.0f;
+    ax->cmd.open_rpm  = FOC_DEF_OPEN_RPM;
+
+    ax->fast.dir = 1;
+}
+
+void foc_axis_reset_controllers(foc_axis_t *ax)
+{
+    ax->id_int       = 0.0f;
+    ax->iq_int       = 0.0f;
+    ax->spd_int      = 0.0f;
+    ax->iq_cmd       = 0.0f;
+    ax->fast.iq_cmd  = 0.0f;
+    ax->spd_ref_rads = ax->obs.omega_filt;
+    ax->open_theta_e = 0.0f;
+    ax->run_ticks    = 0U;
+}
+
+void foc_axis_start_align(foc_axis_t *ax)
+{
+    foc_axis_reset_controllers(ax);
+    ax->cal_stage   = 0U;
+    ax->cal_ticks   = 0U;
+    ax->cal_theta_e = 0.0f;
+    ax->cal_sum_sin = 0.0f;
+    ax->cal_sum_cos = 0.0f;
+    ax->cal_samples = 0U;
+}
+
+void foc_axis_publish_fast_link(foc_axis_t *ax)
+{
+    const foc_observer_t *e = &ax->obs;
+    const uint32_t pm = __get_PRIMASK();
+    __disable_irq();
+    ax->fast.frac_rad    = e->frac_rad;
+    ax->fast.pll_omega   = e->pll_omega;
+    ax->fast.omega_filt  = e->omega_filt;
+    ax->fast.iq_cmd      = ax->iq_cmd;
+    ax->fast.sample_tick = e->sample_tick;
+    ax->fast.valid       = e->valid;
+    ax->fast.calibrated  = e->calibrated;
+    ax->fast.dir         = e->dir;
+    ax->fast.elec_zero   = e->elec_zero;
+    __set_PRIMASK(pm);
+}
+
+axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
+                              volatile axis_telem_t *t,
+                              uint16_t raw_12b,
+                              bool read_ok,
+                              uint32_t isr_tick,
+                              bool bridge_active)
+{
+    const foc_config_t *cfg = &ax->cfg;
+    const foc_command_t *cmd = &ax->cmd;
+    foc_observer_t *e = &ax->obs;
+
+    const axis_fault_t obs_fault = foc_observer_update_2k(
+        e, cfg, raw_12b, read_ok, isr_tick, bridge_active && (cmd->mode != MODE_OPEN));
+
+    if (!e->valid) {
+        ax->fast.valid = 0U;
+        t->enc_valid   = 0U;
+        return obs_fault;
+    }
+
+    const float  rpm_now = e->omega_filt * FOC_RADS_TO_RPM;
+    const double pos_deg = foc_observer_pos_deg_rel(e);
+
+    t->enc_raw       = e->raw;
+    t->enc_valid     = 1U;
+    t->enc_cal       = e->calibrated;
+    t->enc_dir       = e->dir;
+    t->enc_zero_mrad = foc_round_i32(e->elec_zero * 1000.0f);
+    t->cal_err_cdeg  = foc_round_i32(e->cal_err_deg * 100.0f);
+    t->rpm_c10       = foc_round_i32(rpm_now * 10.0f);
+    t->pos_cdeg      = foc_round_d32(pos_deg * 100.0);
+    t->pos_ref_cdeg  = foc_round_i32(cmd->target_pos_deg * 100.0f);
+
+    if (bridge_active && (t->state == AXIS_RUN) && (fabsf(rpm_now) > FOC_OVERSPEED_RPM)) {
+        return FAULT_OVERSPEED;
+    }
+
+    const float iq_lim = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
+
+    if (bridge_active && (t->state == AXIS_RUN)) {
+        switch (cmd->mode) {
+        case MODE_TORQUE:
+            ax->iq_cmd       = foc_clipf(cmd->target_iq_a, -iq_lim, iq_lim);
+            ax->spd_ref_rads = e->omega_filt;
+            ax->spd_int      = ax->iq_cmd;
+            t->rpm_ref_c10   = t->rpm_c10;
+            break;
+
+        case MODE_MIT: {
+            const float pos_rad = (float)(pos_deg * (double)FOC_DEG_TO_RAD);
+            const float pos_err = cmd->mit_p_des - pos_rad;
+            const float vel_err = cmd->mit_v_des - e->omega_filt;
+            const float tau_cmd = cmd->mit_kp * pos_err + cmd->mit_kd * vel_err + cmd->mit_t_ff;
+            const float kt      = foc_config_kt(cfg);
+            ax->iq_cmd          = foc_clipf(tau_cmd / kt, -iq_lim, iq_lim);
+            ax->spd_ref_rads    = cmd->mit_v_des;
+            ax->spd_int         = ax->iq_cmd;
+            t->rpm_ref_c10      = foc_round_i32(cmd->mit_v_des * FOC_RADS_TO_RPM * 10.0f);
+            t->pos_ref_cdeg     = foc_round_i32(cmd->mit_p_des * FOC_RAD_TO_DEG * 100.0f);
+            break;
+        }
+
+        case MODE_SPEED:
+        case MODE_POS: {
+            float desired_rads;
+            if (cmd->mode == MODE_POS) {
+                const float pos_err_rad = (float)((double)cmd->target_pos_deg - pos_deg) * FOC_DEG_TO_RAD;
+                const float vmax        = foc_clipf(cfg->pos_max_rpm, 5.0f, FOC_MAX_CMD_RPM) * FOC_RPM_TO_RADS;
+                /* Position PD: P on angle error, D damps measured velocity (no setpoint kick) */
+                const float raw_vel_cmd = cfg->pos_kp * pos_err_rad - cfg->pos_kd * e->omega_filt;
+                desired_rads            = foc_clipf(raw_vel_cmd, -vmax, vmax);
+            } else {
+                desired_rads = foc_clipf(cmd->target_rpm, -FOC_MAX_CMD_RPM, FOC_MAX_CMD_RPM) * FOC_RPM_TO_RADS;
+            }
+
+            /* Slew-rate limiter */
+            const float max_step = fmaxf(cfg->accel_rpm_s, 10.0f) * FOC_RPM_TO_RADS * BSP_OUTER_DT_S;
+            const float diff     = desired_rads - ax->spd_ref_rads;
+            if (diff > max_step)       { ax->spd_ref_rads += max_step; }
+            else if (diff < -max_step) { ax->spd_ref_rads -= max_step; }
+            else                       { ax->spd_ref_rads  = desired_rads; }
+
+            const float spd_err = ax->spd_ref_rads - e->omega_filt;
+            const float p_term  = cfg->spd_kp * spd_err;
+            const float trial_i = ax->spd_int + (cfg->spd_ki * BSP_OUTER_DT_S) * spd_err;
+            const float out_raw = p_term + trial_i;
+            const float out_sat = foc_clipf(out_raw, -iq_lim, iq_lim);
+
+            /* Conditional anti-windup */
+            if ((out_raw == out_sat) || (spd_err * out_sat < 0.0f)) {
+                ax->spd_int = foc_clipf(trial_i, -iq_lim, iq_lim);
+            }
+            ax->iq_cmd     = out_sat;
+            t->rpm_ref_c10 = foc_round_i32(ax->spd_ref_rads * FOC_RADS_TO_RPM * 10.0f);
+            break;
+        }
+
+        case MODE_OPEN:
+            ax->iq_cmd     = 0.0f;
+            t->rpm_ref_c10 = foc_round_i32(cmd->open_rpm * 10.0f);
+            break;
+
+        default:
+            ax->iq_cmd     = 0.0f;
+            t->rpm_ref_c10 = 0;
+            break;
+        }
+    } else {
+        t->rpm_ref_c10 = (cmd->mode == MODE_OPEN)
+            ? foc_round_i32(cmd->open_rpm * 10.0f)
+            : foc_round_i32(cmd->target_rpm * 10.0f);
+    }
+
+    foc_axis_publish_fast_link(ax);
+    return obs_fault;
+}
+
+static void apply_svpwm(volatile axis_telem_t *t, float va, float vb, float vbus, foc_duty_t *duty)
+{
+    const float inv_vbus   = 1.0f / fmaxf(vbus, 6.0f);
+    const float u          = va * inv_vbus;
+    const float v          = (-0.5f * va + FOC_SQRT3_2 * vb) * inv_vbus;
+    const float w          = (-0.5f * va - FOC_SQRT3_2 * vb) * inv_vbus;
+
+    const float hi         = fmaxf(u, fmaxf(v, w));
+    const float lo         = fminf(u, fminf(v, w));
+    const float raw_spread = hi - lo;
+    const float scale      = BSP_MAX_DUTY_SPREAD / fmaxf(BSP_MAX_DUTY_SPREAD, raw_spread);
+    const float mid        = 0.5f * (hi + lo);
+
+    duty->u = 0.5f + (u - mid) * scale;
+    duty->v = 0.5f + (v - mid) * scale;
+    duty->w = 0.5f + (w - mid) * scale;
+    t->duty_spread_pm = (uint32_t)(raw_spread * scale * 1000.0f + 0.5f);
+}
+
+axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
+                               volatile axis_telem_t *t,
+                               float iu,
+                               float iv,
+                               float vbus,
+                               uint32_t isr_tick,
+                               foc_duty_t *duty,
+                               bool *cal_done)
+{
+    *cal_done = false;
+    const foc_config_t  *cfg = &ax->cfg;
+    const foc_command_t *cmd = &ax->cmd;
+    foc_observer_t      *e   = &ax->obs;
+    const float pp = (float)((cfg->pole_pairs > 0U) ? cfg->pole_pairs : 1U);
+
+    /* Clarke transform */
+    const float ia = iu;
+    const float ib = (iu + 2.0f * iv) * FOC_INV_SQRT3;
+
+    float theta_e      = 0.0f;
+    float omega_e      = 0.0f;
+    float id_ref       = 0.0f;
+    float iq_ref       = 0.0f;
+    bool  voltage_open = false;
+
+    if (t->state == AXIS_ENC_CAL) {
+        if (!e->valid) { return FAULT_ENC_LOSS; }
+        const float i_cal      = foc_clipf(cfg->cal_current_a, 0.15f, BSP_HARD_CAL_A);
+        const float sweep_step = (FOC_TWO_PI * pp) / (float)CAL_SWEEP_TICKS;
+        ++ax->cal_ticks;
+
+        if (ax->cal_stage == 0U) {
+            const float frac = fminf((float)ax->cal_ticks / (float)CAL_RAMP_TICKS, 1.0f);
+            id_ref  = i_cal * frac;
+            theta_e = 0.0f;
+            if (ax->cal_ticks >= CAL_RAMP_TICKS) {
+                ax->cal_stage = 1U;
+                ax->cal_ticks = 0U;
+            }
+        } else if (ax->cal_stage == 1U) {
+            id_ref  = i_cal;
+            theta_e = 0.0f;
+            if (ax->cal_ticks >= CAL_HOLD_TICKS) {
+                ax->cal_mech_start = foc_observer_mech_rad_unwrapped(e);
+                ax->cal_theta_e    = 0.0f;
+                ax->cal_stage      = 2U;
+                ax->cal_ticks      = 0U;
+            }
+        } else if (ax->cal_stage == 2U) {
+            id_ref          = i_cal;
+            ax->cal_theta_e += sweep_step;
+            theta_e         = foc_wrap_pi(ax->cal_theta_e);
+            if (ax->cal_ticks >= CAL_SWEEP_TICKS) {
+                ax->cal_mech_peak = foc_observer_mech_rad_unwrapped(e);
+                const double travel = ax->cal_mech_peak - ax->cal_mech_start;
+                if ((fabs(travel) < 0.80 * (double)FOC_TWO_PI) ||
+                    (fabs(travel) > 1.20 * (double)FOC_TWO_PI)) {
+                    return FAULT_ENC_CAL;
+                }
+                e->dir          = (travel > 0.0) ? 1 : -1;
+                ax->cal_stage   = 3U;
+                ax->cal_ticks   = 0U;
+                ax->cal_sum_sin = 0.0f;
+                ax->cal_sum_cos = 0.0f;
+                ax->cal_samples = 0U;
+            }
+        } else if (ax->cal_stage == 3U) {
+            id_ref          = i_cal;
+            ax->cal_theta_e -= sweep_step;
+            theta_e         = foc_wrap_pi(ax->cal_theta_e);
+            if ((ax->cal_ticks % 20U) == 0U) {
+                const float mech_e = (float)e->dir * pp * e->frac_rad;
+                const float diff   = foc_wrap_pi(ax->cal_theta_e - mech_e);
+                ax->cal_sum_sin   += foc_sinf(diff);
+                ax->cal_sum_cos   += foc_cosf(diff);
+                ++ax->cal_samples;
+            }
+            if (ax->cal_ticks >= CAL_SWEEP_TICKS) {
+                ax->cal_stage = 4U;
+                ax->cal_ticks = 0U;
+            }
+        } else {
+            id_ref          = i_cal;
+            ax->cal_theta_e += sweep_step;
+            theta_e         = foc_wrap_pi(ax->cal_theta_e);
+            if ((ax->cal_ticks % 20U) == 0U) {
+                const float mech_e = (float)e->dir * pp * e->frac_rad;
+                const float diff   = foc_wrap_pi(ax->cal_theta_e - mech_e);
+                ax->cal_sum_sin   += foc_sinf(diff);
+                ax->cal_sum_cos   += foc_cosf(diff);
+                ++ax->cal_samples;
+            }
+            if (ax->cal_ticks >= CAL_SWEEP_TICKS) {
+                const float zero      = foc_wrap_2pi(atan2f(ax->cal_sum_sin, ax->cal_sum_cos));
+                const float r         = hypotf(ax->cal_sum_sin, ax->cal_sum_cos) /
+                                        fmaxf((float)ax->cal_samples, 1.0f);
+                const float sigma_rad = (r < 0.999999f)
+                                        ? sqrtf(fmaxf(0.0f, -2.0f * logf(fmaxf(r, 0.01f))))
+                                        : 0.0f;
+                e->elec_zero         = zero;
+                e->calibrated        = 1U;
+                e->cal_err_deg       = sigma_rad * FOC_RAD_TO_DEG;
+                ax->fast.elec_zero   = zero;
+                ax->fast.calibrated  = 1U;
+                ax->fast.dir         = e->dir;
+                t->enc_cal           = 1U;
+                t->enc_dir           = e->dir;
+                t->enc_zero_mrad     = foc_round_i32(zero * 1000.0f);
+                t->cal_err_cdeg      = foc_round_i32(e->cal_err_deg * 100.0f);
+                *cal_done            = true;
+                duty->u = duty->v = duty->w = 0.5f;
+                return FAULT_NONE;
+            }
+        }
+    } else if (t->state == AXIS_RUN) {
+        ++ax->run_ticks;
+        if (cmd->mode == MODE_OPEN) {
+            omega_e          = cmd->open_rpm * FOC_RPM_TO_RADS * pp;
+            ax->open_theta_e = foc_wrap_pi(ax->open_theta_e + omega_e * BSP_PWM_DT_S);
+            theta_e          = ax->open_theta_e;
+            voltage_open     = true;
+        } else if (cmd->mode == MODE_OFF) {
+            duty->u = duty->v = duty->w = 0.5f;
+            return FAULT_NONE;
+        } else {
+            const foc_fast_link_t *fl = &ax->fast;
+            if (!fl->valid)      { return FAULT_ENC_LOSS; }
+            if (!fl->calibrated) { return FAULT_ENC_CAL;  }
+
+            const uint32_t age_ticks = isr_tick - fl->sample_tick;
+            const float dt_extrap    = fminf((float)age_ticks * BSP_PWM_DT_S, 0.002f) +
+                                       foc_clipf(cfg->enc_lag_us, 0.0f, 1500.0f) * 1.0e-6f;
+            const float mech_now     = fl->frac_rad + fl->pll_omega * dt_extrap;
+            theta_e                  = foc_wrap_pi((float)fl->dir * pp * mech_now + fl->elec_zero);
+            omega_e                  = pp * fl->omega_filt;
+            id_ref                   = 0.0f;
+            const float iq_lim       = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
+            iq_ref                   = foc_clipf(fl->iq_cmd, -iq_lim, iq_lim);
+        }
+    }
+
+    const float s  = foc_sinf(theta_e);
+    const float c  = foc_cosf(theta_e);
+    const float id = ia * c + ib * s;
+    const float iq = ib * c - ia * s;
+
+    const float v_bus_max = BSP_MAX_DUTY_SPREAD * vbus * FOC_INV_SQRT3;
+    const float v_max     = fminf(foc_clipf(cfg->vlim_v, 1.0f, BSP_HARD_VLIM_V), v_bus_max);
+
+    float vd, vq;
+    if (voltage_open) {
+        vd = foc_clipf(cmd->open_vd_v, -v_max, v_max);
+        vq = foc_clipf(cmd->open_vq_v, -v_max, v_max);
+    } else {
+        float kp_i, ki_i;
+        if (cfg->cur_loop_mode == (uint8_t)CUR_LOOP_EXPLICIT) {
+            kp_i = foc_clipf(cfg->cur_kp, 0.01f, 100.0f);
+            ki_i = foc_clipf(cfg->cur_ki, 0.0f, 50000.0f);
+        } else {
+            const float wc = FOC_TWO_PI * foc_clipf(cfg->cur_bw_hz, 20.0f, 1000.0f);
+            kp_i = wc * cfg->ls_h;
+            ki_i = wc * cfg->rs_ohm;
+        }
+
+        const float err_d = id_ref - id;
+        const float err_q = iq_ref - iq;
+
+        const float ff    = (cfg->ff_enable && (t->state == AXIS_RUN)) ? 1.0f : 0.0f;
+        const float vd_ff = ff * (-omega_e * cfg->ls_h * iq_ref);
+        const float vq_ff = ff * (omega_e * cfg->ls_h * id_ref + omega_e * cfg->flux_wb);
+
+        const float trial_id = ax->id_int + (ki_i * BSP_PWM_DT_S) * err_d;
+        const float trial_iq = ax->iq_int + (ki_i * BSP_PWM_DT_S) * err_q;
+
+        vd = trial_id + kp_i * err_d + vd_ff;
+        vq = trial_iq + kp_i * err_q + vq_ff;
+
+        const float v_norm = sqrtf(vd * vd + vq * vq);
+        if (v_norm > v_max) {
+            const float k = v_max / v_norm;
+            vd *= k;
+            vq *= k;
+            if (err_d * vd < 0.0f) { ax->id_int = foc_clipf(trial_id, -v_max, v_max); }
+            if (err_q * vq < 0.0f) { ax->iq_int = foc_clipf(trial_iq, -v_max, v_max); }
+        } else {
+            ax->id_int = foc_clipf(trial_id, -v_max, v_max);
+            ax->iq_int = foc_clipf(trial_iq, -v_max, v_max);
+        }
+    }
+
+    t->id_ma        = (int32_t)(1000.0f * id);
+    t->iq_ma        = (int32_t)(1000.0f * iq);
+    t->iq_ref_ma    = (int32_t)(1000.0f * iq_ref);
+    t->vd_mv        = (int32_t)(1000.0f * vd);
+    t->vq_mv        = (int32_t)(1000.0f * vq);
+    t->theta_e_mrad = (int32_t)(theta_e * 1000.0f);
+
+    /* +0.5*Ts PWM update lead compensation */
+    const float theta_out = foc_wrap_pi(theta_e + (0.5f * BSP_PWM_DT_S) * omega_e);
+    const float s_out     = foc_sinf(theta_out);
+    const float c_out     = foc_cosf(theta_out);
+    apply_svpwm(t, vd * c_out - vq * s_out, vd * s_out + vq * c_out, vbus, duty);
+    return FAULT_NONE;
+}
+
+const char *foc_state_name(uint32_t st)
+{
+    static const char *const names[] = {
+        "CAL_ADC", "READY", "BOOT", "ENC_CAL", "RUN", "FAULT"
+    };
+    return (st < (sizeof(names) / sizeof(names[0]))) ? names[st] : "?";
+}
+
+const char *foc_mode_name(uint32_t m)
+{
+    static const char *const names[] = {
+        "OFF", "OPEN", "TORQUE", "SPEED", "POS", "MIT"
+    };
+    return (m < (sizeof(names) / sizeof(names[0]))) ? names[m] : "?";
+}
+
+const char *foc_fault_name(uint32_t f)
+{
+    static const char *const names[] = {
+        "NONE", "CLOCK", "ADC_OFFSET", "ADC_TIMEOUT", "TIMING",
+        "BUS_RANGE", "DRIVER_BKIN", "OVERCURRENT", "OVERTEMP",
+        "ENC_LOSS", "ENC_CAL", "OVERSPEED"
+    };
+    return (f < (sizeof(names) / sizeof(names[0]))) ? names[f] : "?";
+}

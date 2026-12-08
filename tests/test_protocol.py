@@ -1,0 +1,87 @@
+"""Offline unit tests for CMFOC_Prog1.0 UART binary framing, CRC16, and CAN MIT codecs."""
+
+from __future__ import annotations
+
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+HOST_DIR = Path(__file__).resolve().parents[1] / "host"
+if str(HOST_DIR) not in sys.path:
+    sys.path.insert(0, str(HOST_DIR))
+
+from cmfoc_studio.protocol.can_link import MIT_PRESETS, pack_mit_cmd, unpack_mit_fb
+from cmfoc_studio.protocol.constants import (
+    PROTO_VER_BYTE,
+    SYNC_0,
+    SYNC_1,
+    TELEM_STRUCT,
+    TYPE_TELEM_DUAL,
+    crc16_ccitt,
+    unpack_telem_payload,
+)
+from cmfoc_studio.protocol.uart_link import HybridParser
+
+
+def _make_bin_frame(seq: int, uptime_ms: int, vbus_mv: int, m1_rpm_c10: int, m2_rpm_c10: int) -> bytes:
+    ax1 = (4, 0, 3, 0x07, 1024, 300, 10, 120, 125, 100, 850, 200, m1_rpm_c10, 600, 18000, 18000, 18, 500)
+    ax2 = (4, 0, 4, 0x07, 2048, 250, -5, -80, -80, -50, -600, 150, m2_rpm_c10, -600, -18000, -18000, 19, -500)
+    payload = TELEM_STRUCT.pack(seq, uptime_ms, vbus_mv, 235, 245, 0x0F, *ax1, *ax2)
+    hdr = bytes([PROTO_VER_BYTE, TYPE_TELEM_DUAL, len(payload)])
+    crc = crc16_ccitt(hdr + payload)
+    return bytes([SYNC_0, SYNC_1]) + hdr + payload + struct.pack("<H", crc)
+
+
+class TestProtocols(unittest.TestCase):
+    def test_crc16_known_vector(self) -> None:
+        # Standard CRC-16/CCITT-FALSE check value for "123456789" is 0x29B1
+        self.assertEqual(crc16_ccitt(b"123456789"), 0x29B1)
+
+    def test_hybrid_interleaved_ascii_and_binary(self) -> None:
+        parser = HybridParser()
+        f1 = _make_bin_frame(1, 1000, 24000, 600, -600)
+        f2 = _make_bin_frame(2, 1005, 23950, 605, -595)
+        stream = b"OK START mask=3\r\n" + f1[:37] + f1[37:] + b"EVENT CAL_DONE M1\r\n" + f2
+
+        # Feed byte-by-byte in irregular chunks to verify boundary robustness
+        all_lines, all_frames = [], []
+        for i in range(0, len(stream), 13):
+            lines, frames = parser.feed(stream[i : i + 13], 1.23)
+            all_lines.extend(lines)
+            all_frames.extend(frames)
+
+        self.assertEqual(parser.crc_errors, 0)
+        self.assertEqual(parser.seq_gaps, 0)
+        self.assertEqual(all_lines, ["OK START mask=3", "EVENT CAL_DONE M1"])
+        self.assertEqual(len(all_frames), 2)
+        self.assertAlmostEqual(all_frames[0].vbus_v, 24.0, places=3)
+        self.assertAlmostEqual(all_frames[0].axes[0].rpm, 60.0, places=1)
+        self.assertAlmostEqual(all_frames[1].axes[1].rpm, -59.5, places=1)
+
+    def test_binary_crc_corruption_rejected(self) -> None:
+        parser = HybridParser()
+        bad = bytearray(_make_bin_frame(10, 5000, 24000, 0, 0))
+        bad[20] ^= 0xFF
+        _lines, frames = parser.feed(bytes(bad), 0.0)
+        self.assertEqual(len(frames), 0)
+        self.assertEqual(parser.crc_errors, 1)
+
+    def test_mit_pack_and_fb_unpack(self) -> None:
+        r = MIT_PRESETS["2208"]
+        cmd = pack_mit_cmd(r, 1.57, -2.5, 0.35, 0.008, 0.025)
+        self.assertEqual(len(cmd), 8)
+        # Synthesize feedback frame matching firmware packing
+        fb_raw = bytes([0x01, 0x80, 0x00, 0x80, 0x08, 0x00, 25, (3 << 5) | (4 << 2) | 3])
+        fb = unpack_mit_fb(r, fb_raw)
+        self.assertIsNotNone(fb)
+        assert fb is not None
+        self.assertEqual(fb["motor_id"], 1)
+        self.assertEqual(fb["fault"], 0)
+        self.assertEqual(fb["t_mos_c"], 25)
+        self.assertEqual(fb["mode"], 3)
+        self.assertEqual(fb["state"], 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

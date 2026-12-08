@@ -1,0 +1,489 @@
+"""Tuning & Motor Config Tab — Sensored/Sensorless config, Current/Speed/Position loops & limits."""
+
+from __future__ import annotations
+
+import re
+from typing import Callable, Dict, Optional
+
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+def _parse_kv(line: str) -> Dict[str, str]:
+    return dict(re.findall(r"([A-Za-z0-9_]+)=([^\s]+)", line))
+
+
+class TuningTab(QWidget):
+    """Per-axis Motor Model, Feedback Source, Cascaded PID Tuning, Observer & Safety Limits."""
+
+    def __init__(self, send_cmd: Callable[[str], None], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._send = send_cmd
+        self._hard_iq_a = 2.0
+        self._hard_v_v = 12.0
+        self._hard_ocp_ma = 3500
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(10)
+
+        # Top action bar
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(QLabel("目标轴:"))
+        self._cmb_axis = QComboBox()
+        self._cmb_axis.addItems(["M1 (Motor 1)", "M2 (Motor 2)", "ALL (双路同步)"])
+        self._cmb_axis.currentIndexChanged.connect(lambda: self._send("PARAMS ALL"))
+        bar.addWidget(self._cmb_axis)
+
+        btn_read = QPushButton("↻ 读取 RAM 参数")
+        btn_read.clicked.connect(lambda: self._send("PARAMS ALL"))
+        bar.addWidget(btn_read)
+
+        btn_apply_all = QPushButton("应用全部参数 (RAM)")
+        btn_apply_all.setObjectName("PrimaryBtn")
+        btn_apply_all.clicked.connect(self._apply_all)
+        bar.addWidget(btn_apply_all)
+
+        btn_save = QPushButton("💾 保存到 Flash")
+        btn_save.setObjectName("SuccessBtn")
+        btn_save.clicked.connect(lambda: self._send("SAVE"))
+        bar.addWidget(btn_save)
+
+        btn_def = QPushButton("恢复默认")
+        btn_def.setObjectName("WarnBtn")
+        btn_def.clicked.connect(self._restore_defaults)
+        bar.addWidget(btn_def)
+
+        bar.addStretch(1)
+        self._lbl_hard = QLabel("固件安全上限: Iq ≤ 2.00A · Vdq ≤ 12.0V · OCP ≤ 3500mA")
+        self._lbl_hard.setProperty("class", "Pill")
+        bar.addWidget(self._lbl_hard)
+        outer.addLayout(bar)
+
+        # Scrollable 2x2 grid of clean cards
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setSpacing(12)
+        grid.setContentsMargins(2, 2, 2, 2)
+
+        grid.addWidget(self._build_motor_card(), 0, 0)
+        grid.addWidget(self._build_current_card(), 0, 1)
+        grid.addWidget(self._build_speed_pos_card(), 1, 0)
+        grid.addWidget(self._build_observer_limit_card(), 1, 1)
+        grid.setRowStretch(2, 1)
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+
+    def _axis_token(self) -> str:
+        idx = self._cmb_axis.currentIndex()
+        return "1" if idx == 0 else ("2" if idx == 1 else "ALL")
+
+    def _card(self, title: str, subtitle: str) -> tuple[QFrame, QVBoxLayout]:
+        f = QFrame()
+        f.setProperty("class", "Card")
+        v = QVBoxLayout(f)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+        t = QLabel(title)
+        t.setProperty("class", "SectionTitle")
+        s = QLabel(subtitle)
+        s.setProperty("class", "Muted")
+        v.addWidget(t)
+        v.addWidget(s)
+        return f, v
+
+    def _build_motor_card(self) -> QFrame:
+        f, lay = self._card("电机模型与反馈源配置", "支持按轴配置电机参数与有感/无感传感器类型（需停机修改）")
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._cmb_sensor = QComboBox()
+        self._cmb_sensor.addItem("AS5600 (I2C 12-bit 磁编码器) — 已就绪", "AS5600")
+        self._cmb_sensor.addItem("SPI 磁编码器 (MT6701/AS5048A) — Phase 4", "SPI")
+        self._cmb_sensor.addItem("ABZ 32-bit 伺服编码器 (CMFOC 3.1) — Phase 4", "ABZ")
+        self._cmb_sensor.addItem("无感 SMO 滑模观测器 — Phase 4", "SENSORLESS")
+
+        self._spn_pp = QSpinBox()
+        self._spn_pp.setRange(1, 64)
+        self._spn_pp.setValue(7)
+
+        self._spn_rs = QDoubleSpinBox()
+        self._spn_rs.setRange(0.02, 200.0)
+        self._spn_rs.setDecimals(3)
+        self._spn_rs.setSuffix(" Ω")
+        self._spn_rs.setValue(7.80)
+
+        self._spn_ls = QDoubleSpinBox()
+        self._spn_ls.setRange(0.005, 500.0)
+        self._spn_ls.setDecimals(3)
+        self._spn_ls.setSuffix(" mH")
+        self._spn_ls.setValue(4.25)
+
+        self._spn_flux = QDoubleSpinBox()
+        self._spn_flux.setRange(0.1, 500.0)
+        self._spn_flux.setDecimals(3)
+        self._spn_flux.setSuffix(" mWb")
+        self._spn_flux.setValue(5.50)
+
+        g.addWidget(QLabel("反馈源:"), 0, 0)
+        g.addWidget(self._cmb_sensor, 0, 1, 1, 3)
+        g.addWidget(QLabel("极对数 PP:"), 1, 0)
+        g.addWidget(self._spn_pp, 1, 1)
+        g.addWidget(QLabel("相电阻 Rs:"), 1, 2)
+        g.addWidget(self._spn_rs, 1, 3)
+        g.addWidget(QLabel("相电感 Ls:"), 2, 0)
+        g.addWidget(self._spn_ls, 2, 1)
+        g.addWidget(QLabel("磁链 Flux:"), 2, 2)
+        g.addWidget(self._spn_flux, 2, 3)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_motor = QPushButton("应用电机模型")
+        btn_motor.clicked.connect(self._apply_motor)
+        btn_sensor = QPushButton("切换反馈源")
+        btn_sensor.clicked.connect(self._apply_sensor)
+        row.addWidget(btn_motor)
+        row.addWidget(btn_sensor)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
+    def _build_current_card(self) -> QFrame:
+        f, lay = self._card("20 kHz dq 电流环整定", "支持 IMC 按带宽自动整定或显式 Kp/Ki 手动整定")
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._cmb_curmode = QComboBox()
+        self._cmb_curmode.addItem("IMC 模型带宽整定 (Kp=ωc·Ls, Ki=ωc·Rs)", "IMC")
+        self._cmb_curmode.addItem("手动显式 PI 整定 (Kp / Ki)", "PI")
+
+        self._spn_curbw = QDoubleSpinBox()
+        self._spn_curbw.setRange(20.0, 1000.0)
+        self._spn_curbw.setDecimals(1)
+        self._spn_curbw.setSuffix(" Hz")
+        self._spn_curbw.setValue(250.0)
+
+        self._spn_curkp = QDoubleSpinBox()
+        self._spn_curkp.setRange(0.01, 100.0)
+        self._spn_curkp.setDecimals(4)
+        self._spn_curkp.setSuffix(" V/A")
+        self._spn_curkp.setValue(6.6759)
+
+        self._spn_curki = QDoubleSpinBox()
+        self._spn_curki.setRange(0.0, 50000.0)
+        self._spn_curki.setDecimals(1)
+        self._spn_curki.setSuffix(" V/(A·s)")
+        self._spn_curki.setValue(12252.2)
+
+        self._chk_ff = QCheckBox("启用交叉耦合解耦 + 反电动势前馈 (FF)")
+        self._chk_ff.setChecked(True)
+
+        g.addWidget(QLabel("整定模式:"), 0, 0)
+        g.addWidget(self._cmb_curmode, 0, 1, 1, 3)
+        g.addWidget(QLabel("IMC 带宽:"), 1, 0)
+        g.addWidget(self._spn_curbw, 1, 1)
+        g.addWidget(QLabel("显式 Kp:"), 2, 0)
+        g.addWidget(self._spn_curkp, 2, 1)
+        g.addWidget(QLabel("显式 Ki:"), 2, 2)
+        g.addWidget(self._spn_curki, 2, 3)
+        g.addWidget(self._chk_ff, 3, 0, 1, 4)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn = QPushButton("应用电流环参数")
+        btn.clicked.connect(self._apply_current)
+        row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
+    def _build_speed_pos_card(self) -> QFrame:
+        f, lay = self._card("2 kHz 速度环 PI 与 位置环 PD", "支持速度斜坡限制、位置误差比例与实测速度阻尼 D 项")
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_spdkp = QDoubleSpinBox()
+        self._spn_spdkp.setRange(0.0, 5.0)
+        self._spn_spdkp.setDecimals(5)
+        self._spn_spdkp.setSingleStep(0.001)
+        self._spn_spdkp.setValue(0.008)
+
+        self._spn_spdki = QDoubleSpinBox()
+        self._spn_spdki.setRange(0.0, 500.0)
+        self._spn_spdki.setDecimals(4)
+        self._spn_spdki.setSingleStep(0.05)
+        self._spn_spdki.setValue(0.65)
+
+        self._spn_accel = QDoubleSpinBox()
+        self._spn_accel.setRange(10.0, 50000.0)
+        self._spn_accel.setDecimals(0)
+        self._spn_accel.setSuffix(" RPM/s")
+        self._spn_accel.setValue(2500.0)
+
+        self._spn_poskp = QDoubleSpinBox()
+        self._spn_poskp.setRange(0.0, 500.0)
+        self._spn_poskp.setDecimals(2)
+        self._spn_poskp.setValue(12.0)
+
+        self._spn_poskd = QDoubleSpinBox()
+        self._spn_poskd.setRange(0.0, 50.0)
+        self._spn_poskd.setDecimals(4)
+        self._spn_poskd.setSingleStep(0.01)
+        self._spn_poskd.setValue(0.0)
+
+        self._spn_posmax = QDoubleSpinBox()
+        self._spn_posmax.setRange(5.0, 1500.0)
+        self._spn_posmax.setDecimals(1)
+        self._spn_posmax.setSuffix(" RPM")
+        self._spn_posmax.setValue(300.0)
+
+        g.addWidget(QLabel("速度 Kp (A·s/rad):"), 0, 0)
+        g.addWidget(self._spn_spdkp, 0, 1)
+        g.addWidget(QLabel("速度 Ki (A/rad):"), 0, 2)
+        g.addWidget(self._spn_spdki, 0, 3)
+        g.addWidget(QLabel("加速度斜坡:"), 1, 0)
+        g.addWidget(self._spn_accel, 1, 1)
+        g.addWidget(QLabel("位置 Kp (1/s):"), 2, 0)
+        g.addWidget(self._spn_poskp, 2, 1)
+        g.addWidget(QLabel("位置 Kd (阻尼):"), 2, 2)
+        g.addWidget(self._spn_poskd, 2, 3)
+        g.addWidget(QLabel("位置限速:"), 3, 0)
+        g.addWidget(self._spn_posmax, 3, 1)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_s = QPushButton("应用速度环")
+        btn_s.clicked.connect(self._apply_speed)
+        btn_p = QPushButton("应用位置环")
+        btn_p.clicked.connect(self._apply_pos)
+        row.addWidget(btn_s)
+        row.addWidget(btn_p)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
+    def _build_observer_limit_card(self) -> QFrame:
+        f, lay = self._card("观测器与安全限幅", "α-β Luenberger 观测器带宽、延时补偿与软件电流/电压/过流边界")
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_pllbw = QDoubleSpinBox()
+        self._spn_pllbw.setRange(5.0, 250.0)
+        self._spn_pllbw.setDecimals(1)
+        self._spn_pllbw.setSuffix(" Hz")
+        self._spn_pllbw.setValue(120.0)
+
+        self._spn_lpf = QDoubleSpinBox()
+        self._spn_lpf.setRange(5.0, 350.0)
+        self._spn_lpf.setDecimals(1)
+        self._spn_lpf.setSuffix(" Hz")
+        self._spn_lpf.setValue(200.0)
+
+        self._spn_lag = QDoubleSpinBox()
+        self._spn_lag.setRange(0.0, 1500.0)
+        self._spn_lag.setDecimals(0)
+        self._spn_lag.setSuffix(" µs")
+        self._spn_lag.setValue(250.0)
+
+        self._spn_ilim = QDoubleSpinBox()
+        self._spn_ilim.setRange(0.05, 2.00)
+        self._spn_ilim.setDecimals(2)
+        self._spn_ilim.setSingleStep(0.05)
+        self._spn_ilim.setSuffix(" A")
+        self._spn_ilim.setValue(0.50)
+
+        self._spn_vlim = QDoubleSpinBox()
+        self._spn_vlim.setRange(1.0, 12.0)
+        self._spn_vlim.setDecimals(1)
+        self._spn_vlim.setSuffix(" V")
+        self._spn_vlim.setValue(10.0)
+
+        self._spn_ocp = QSpinBox()
+        self._spn_ocp.setRange(300, 3500)
+        self._spn_ocp.setSingleStep(100)
+        self._spn_ocp.setSuffix(" mA")
+        self._spn_ocp.setValue(1500)
+
+        self._spn_cala = QDoubleSpinBox()
+        self._spn_cala.setRange(0.15, 0.80)
+        self._spn_cala.setDecimals(2)
+        self._spn_cala.setSingleStep(0.05)
+        self._spn_cala.setSuffix(" A")
+        self._spn_cala.setValue(0.35)
+
+        g.addWidget(QLabel("观测器 PLL:"), 0, 0)
+        g.addWidget(self._spn_pllbw, 0, 1)
+        g.addWidget(QLabel("速度 LPF:"), 0, 2)
+        g.addWidget(self._spn_lpf, 0, 3)
+        g.addWidget(QLabel("采样延时补偿:"), 1, 0)
+        g.addWidget(self._spn_lag, 1, 1)
+        g.addWidget(QLabel("运行 Iq 限幅:"), 2, 0)
+        g.addWidget(self._spn_ilim, 2, 1)
+        g.addWidget(QLabel("电压矢量限幅:"), 2, 2)
+        g.addWidget(self._spn_vlim, 2, 3)
+        g.addWidget(QLabel("过流保护 OCP:"), 3, 0)
+        g.addWidget(self._spn_ocp, 3, 1)
+        g.addWidget(QLabel("ALIGN 校准电流:"), 3, 2)
+        g.addWidget(self._spn_cala, 3, 3)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_o = QPushButton("应用观测器")
+        btn_o.clicked.connect(self._apply_obs)
+        btn_l = QPushButton("应用安全限幅")
+        btn_l.clicked.connect(self._apply_limits)
+        row.addWidget(btn_o)
+        row.addWidget(btn_l)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
+    def _apply_motor(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"MOTOR {ax} {self._spn_pp.value()} {self._spn_rs.value():.3f} "
+            f"{self._spn_ls.value():.3f} {self._spn_flux.value():.3f}"
+        )
+
+    def _apply_sensor(self) -> None:
+        ax = self._axis_token()
+        self._send(f"SENSOR {ax} {self._cmb_sensor.currentData()}")
+
+    def _apply_current(self) -> None:
+        ax = self._axis_token()
+        if self._cmb_curmode.currentData() == "PI":
+            self._send(f"TUNE {ax} CURPI {self._spn_curkp.value():.4f} {self._spn_curki.value():.1f}")
+        else:
+            self._send(f"TUNE {ax} CUR {self._spn_curbw.value():.1f}")
+        self._send(f"TUNE {ax} FF {1 if self._chk_ff.isChecked() else 0}")
+
+    def _apply_speed(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"TUNE {ax} SPD {self._spn_spdkp.value():.5f} {self._spn_spdki.value():.4f} {self._spn_accel.value():.0f}"
+        )
+
+    def _apply_pos(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"TUNE {ax} POS {self._spn_poskp.value():.2f} {self._spn_poskd.value():.4f} {self._spn_posmax.value():.1f}"
+        )
+
+    def _apply_obs(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"TUNE {ax} OBS {self._spn_pllbw.value():.1f} {self._spn_lpf.value():.1f} {self._spn_lag.value():.0f}"
+        )
+
+    def _apply_limits(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"LIMIT {ax} {self._spn_ilim.value():.2f} {self._spn_vlim.value():.1f} "
+            f"{self._spn_ocp.value()} {self._spn_cala.value():.2f}"
+        )
+
+    def _apply_all(self) -> None:
+        self._apply_current()
+        self._apply_speed()
+        self._apply_pos()
+        self._apply_obs()
+        self._apply_limits()
+        self._send("PARAMS ALL")
+
+    def _restore_defaults(self) -> None:
+        self._send(f"DEFAULTS {self._axis_token()}")
+        self._send("PARAMS ALL")
+
+    def handle_ascii_line(self, line: str) -> None:
+        if line.startswith("BOARD "):
+            kv = _parse_kv(line)
+            if "hard_iq" in kv:
+                try:
+                    self._hard_iq_a = float(kv["hard_iq"].rstrip("A"))
+                    self._hard_v_v = float(kv.get("hard_v", "12.0V").rstrip("V"))
+                    self._hard_ocp_ma = int(kv.get("hard_ocp", "3500mA").rstrip("mA"))
+                    self._spn_ilim.setMaximum(self._hard_iq_a)
+                    self._spn_vlim.setMaximum(self._hard_v_v)
+                    self._spn_ocp.setMaximum(self._hard_ocp_ma)
+                    self._lbl_hard.setText(
+                        f"固件安全上限: Iq ≤ {self._hard_iq_a:.2f}A · Vdq ≤ {self._hard_v_v:.1f}V · OCP ≤ {self._hard_ocp_ma}mA"
+                    )
+                except ValueError:
+                    pass
+        elif line.startswith("PARAMS "):
+            parts = line.split()
+            if len(parts) < 3:
+                return
+            target_ax = "M2" if self._cmb_axis.currentIndex() == 1 else "M1"
+            if parts[1] != target_ax:
+                return
+            kv = _parse_kv(line)
+            try:
+                if "pp" in kv:
+                    self._spn_pp.setValue(int(kv["pp"]))
+                if "rs" in kv:
+                    self._spn_rs.setValue(float(kv["rs"]))
+                if "ls_mh" in kv:
+                    self._spn_ls.setValue(float(kv["ls_mh"]))
+                if "flux_mwb" in kv:
+                    self._spn_flux.setValue(float(kv["flux_mwb"]))
+                if "curmode" in kv:
+                    self._cmb_curmode.setCurrentIndex(1 if kv["curmode"] == "PI" else 0)
+                if "curbw" in kv:
+                    self._spn_curbw.setValue(float(kv["curbw"]))
+                if "curkp" in kv:
+                    self._spn_curkp.setValue(float(kv["curkp"]))
+                if "curki" in kv:
+                    self._spn_curki.setValue(float(kv["curki"]))
+                if "spdkp" in kv:
+                    self._spn_spdkp.setValue(float(kv["spdkp"]))
+                if "spdki" in kv:
+                    self._spn_spdki.setValue(float(kv["spdki"]))
+                if "poskp" in kv:
+                    self._spn_poskp.setValue(float(kv["poskp"]))
+                if "poskd" in kv:
+                    self._spn_poskd.setValue(float(kv["poskd"]))
+                if "posmax" in kv:
+                    self._spn_posmax.setValue(float(kv["posmax"]))
+                if "accel" in kv:
+                    self._spn_accel.setValue(float(kv["accel"]))
+                if "pllbw" in kv:
+                    self._spn_pllbw.setValue(float(kv["pllbw"]))
+                if "lpf" in kv:
+                    self._spn_lpf.setValue(float(kv["lpf"]))
+                if "lag" in kv:
+                    self._spn_lag.setValue(float(kv["lag"]))
+                if "ilim" in kv:
+                    self._spn_ilim.setValue(float(kv["ilim"]))
+                if "vlim" in kv:
+                    self._spn_vlim.setValue(float(kv["vlim"]))
+                if "ocp" in kv:
+                    self._spn_ocp.setValue(int(kv["ocp"]))
+                if "calA" in kv:
+                    self._spn_cala.setValue(float(kv["calA"]))
+                if "ff" in kv:
+                    self._chk_ff.setChecked(kv["ff"] != "0")
+            except ValueError:
+                pass

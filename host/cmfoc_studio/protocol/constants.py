@@ -1,0 +1,195 @@
+"""Unified CMFOC_Prog1.0 protocol constants, structs, and status enums."""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+RELEASE_TAG = "CMFOC_Prog1.0"
+PROTO_VER_STR = "1.0"
+PROTO_VER_BYTE = 0x10
+
+SYNC_0 = 0xAA
+SYNC_1 = 0xBB
+TYPE_TELEM_DUAL = 0x01
+TELEM_PAYLOAD_LEN = 96
+
+DEFAULT_UART_BAUD = 1500000
+UART_BAUD_CHOICES = [1500000, 1000000, 921600, 460800, 115200]
+
+STATE_NAMES = {
+    0: "CAL_ADC",
+    1: "READY",
+    2: "BOOT",
+    3: "ENC_CAL",
+    4: "RUN",
+    5: "FAULT",
+}
+
+MODE_NAMES = {
+    0: "OFF",
+    1: "OPEN",
+    2: "TORQUE",
+    3: "SPEED",
+    4: "POS",
+    5: "MIT",
+}
+
+FAULT_NAMES = {
+    0: "NONE",
+    1: "CLOCK",
+    2: "ADC_OFFSET",
+    3: "ADC_TIMEOUT",
+    4: "TIMING",
+    5: "BUS_RANGE",
+    6: "DRIVER_BKIN",
+    7: "OVERCURRENT",
+    8: "OVERTEMP",
+    9: "ENC_LOSS",
+    10: "ENC_CAL",
+    11: "OVERSPEED",
+}
+
+SENSOR_NAMES = {
+    0: "AS5600",
+    1: "SPI",
+    2: "ABZ",
+    3: "SENSORLESS",
+}
+
+# Little-endian packed binary telemetry layout (96 bytes total)
+_HDR_FMT = "<IIHhhH"
+_AXIS_FMT = "<BBBBHHhhhhhHiiiiHh"
+TELEM_STRUCT = struct.Struct(_HDR_FMT + _AXIS_FMT[1:] + _AXIS_FMT[1:])
+assert TELEM_STRUCT.size == TELEM_PAYLOAD_LEN
+
+
+def crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+@dataclass(slots=True)
+class AxisTelemetry:
+    state: int
+    fault: int
+    mode: int
+    flags: int
+    enc_raw: int
+    duty_pm: int
+    id_a: float
+    iq_a: float
+    iq_ref_a: float
+    vd_v: float
+    vq_v: float
+    peak_a: float
+    rpm: float
+    rpm_ref: float
+    pos_deg: float
+    pos_ref_deg: float
+    isr_us: float
+    theta_e_rad: float
+
+    @property
+    def bridge_on(self) -> bool:
+        return bool(self.flags & 0x01)
+
+    @property
+    def enc_ok(self) -> bool:
+        return bool(self.flags & 0x02)
+
+    @property
+    def enc_cal(self) -> bool:
+        return bool(self.flags & 0x04)
+
+    @property
+    def cur_explicit(self) -> bool:
+        return bool(self.flags & 0x08)
+
+    @property
+    def sensor_type(self) -> int:
+        return (self.flags >> 4) & 0x03
+
+    @property
+    def ff_enable(self) -> bool:
+        return bool(self.flags & 0x40)
+
+    @property
+    def mech_deg(self) -> float:
+        return (self.enc_raw * 360.0) / 4096.0
+
+
+@dataclass(slots=True)
+class BoardTelemetry:
+    host_time: float
+    seq: int
+    uptime_ms: int
+    vbus_v: float
+    t1_c: float
+    t2_c: float
+    board_flags: int
+    axes: tuple[AxisTelemetry, AxisTelemetry]
+
+    @property
+    def fault_pin_ok(self) -> bool:
+        return bool(self.board_flags & 0x01)
+
+    @property
+    def flash_valid(self) -> bool:
+        return bool(self.board_flags & 0x02)
+
+    @property
+    def can_ready(self) -> bool:
+        return bool(self.board_flags & 0x04)
+
+    @property
+    def can_auth(self) -> bool:
+        return bool(self.board_flags & 0x08)
+
+    @property
+    def can_bus_off(self) -> bool:
+        return bool(self.board_flags & 0x10)
+
+
+def unpack_telem_payload(payload: bytes, host_time: float) -> BoardTelemetry:
+    v = TELEM_STRUCT.unpack(payload)
+    axes = []
+    for idx in range(2):
+        o = 6 + idx * 18
+        axes.append(AxisTelemetry(
+            state=v[o + 0],
+            fault=v[o + 1],
+            mode=v[o + 2],
+            flags=v[o + 3],
+            enc_raw=v[o + 4],
+            duty_pm=v[o + 5],
+            id_a=v[o + 6] * 1e-3,
+            iq_a=v[o + 7] * 1e-3,
+            iq_ref_a=v[o + 8] * 1e-3,
+            vd_v=v[o + 9] * 1e-3,
+            vq_v=v[o + 10] * 1e-3,
+            peak_a=v[o + 11] * 1e-3,
+            rpm=v[o + 12] * 0.1,
+            rpm_ref=v[o + 13] * 0.1,
+            pos_deg=v[o + 14] * 0.01,
+            pos_ref_deg=v[o + 15] * 0.01,
+            isr_us=v[o + 16] * 0.1,
+            theta_e_rad=v[o + 17] * 1e-3,
+        ))
+    return BoardTelemetry(
+        host_time=host_time,
+        seq=v[0],
+        uptime_ms=v[1],
+        vbus_v=v[2] * 1e-3,
+        t1_c=v[3] * 0.1,
+        t2_c=v[4] * 0.1,
+        board_flags=v[5],
+        axes=(axes[0], axes[1]),
+    )
