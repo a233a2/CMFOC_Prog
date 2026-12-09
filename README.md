@@ -1,5 +1,9 @@
 # CMFOC_Prog1.0 — CMFOC3 Official Dual-Axis FOC Firmware & Python Studio
 
+[![Official Product Page](https://img.shields.io/badge/Official%20Page-a233a2.github.io%2FCMFOC-38BDF8?style=for-the-badge&logo=githubpages&logoColor=white)](https://a233a2.github.io/CMFOC/)
+[![Release v1.0.0](https://img.shields.io/badge/Release-CMFOC__Prog1.0%20(v1.0.0)-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.0.0)
+
+> **Official Showcase Page:** [**https://a233a2.github.io/CMFOC/**](https://a233a2.github.io/CMFOC/) (Source repo: [`a233a2/CMFOC`](https://github.com/a233a2/CMFOC))  
 > **Official Release:** `CMFOC_Prog1.0` (`v1.0.0`, Unified Protocol `v1.0`)  
 > **Hardware Targets:** `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, live verified) & `CMFOC 3.1` (`GD32F527RMT7`, dual 32-bit hardware ABZ + SPI0 + I2C + CAN)  
 > **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` I2C / `SPI0` 14-bit / `ABZ` 32-bit)** & **Sensorless (`SMO + PLL`)** — including simultaneous mixed-mode operation!
