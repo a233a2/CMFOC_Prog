@@ -484,8 +484,10 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
 static void can_cb_enable(unsigned idx)
 {
     if (idx >= 2U) { return; }
-    __disable_irq();
     foc_axis_t *ax = &g_drv[idx].foc;
+    /* Precompute soft-float double position outside IRQ-disabled section to keep ADC_IRQn latency < 1 us */
+    const float mit_p_init = (float)(foc_observer_pos_deg_rel(&ax->obs) * (double)FOC_DEG_TO_RAD);
+    __disable_irq();
     const bool is_smo = (ax->cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
     const bool sensor_ok = is_smo
         ? ((ax->cmd.mode == MODE_SPEED) || (ax->cmd.mode == MODE_TORQUE) || (ax->cmd.mode == MODE_OPEN))
@@ -493,7 +495,7 @@ static void can_cb_enable(unsigned idx)
     if ((g_board.ax[idx].state == AXIS_READY) && g_board.fault_pin &&
         bus_ready_ok(g_board.bus_mv) && sensor_ok) {
         if (ax->cmd.mode == MODE_MIT) {
-            ax->cmd.mit_p_des = (float)(foc_observer_pos_deg_rel(&ax->obs) * (double)FOC_DEG_TO_RAD);
+            ax->cmd.mit_p_des = mit_p_init;
             ax->cmd.mit_v_des = 0.0f;
             ax->cmd.mit_kp    = 0.0f;
             ax->cmd.mit_kd    = 0.0f;
@@ -520,8 +522,8 @@ static void can_cb_zero_pos(unsigned idx)
 {
     if (idx >= 2U) { return; }
     if (g_board.ax[idx].bridge_on != 0U) { return; }
-    __disable_irq();
     foc_observer_zero_position(&g_drv[idx].foc.obs);
+    __disable_irq();
     g_drv[idx].foc.cmd.target_pos_deg = 0.0f;
     g_drv[idx].foc.cmd.mit_p_des      = 0.0f;
     __enable_irq();
@@ -1227,12 +1229,20 @@ static void handle_cli(char *cmd, uint32_t now_ms)
                 return;
             }
         }
+        float pos_init[2] = { 0.0f, 0.0f };
+        if (nm == MODE_POS) {
+            for (unsigned i = 0U; i < 2U; ++i) {
+                if (mask & (1U << i)) {
+                    pos_init[i] = (float)foc_observer_pos_deg_rel(&g_drv[i].foc.obs);
+                }
+            }
+        }
         __disable_irq();
         for (unsigned i = 0U; i < 2U; ++i) {
             if (mask & (1U << i)) {
                 g_drv[i].foc.cmd.mode = nm;
                 if (nm == MODE_POS) {
-                    g_drv[i].foc.cmd.target_pos_deg = (float)foc_observer_pos_deg_rel(&g_drv[i].foc.obs);
+                    g_drv[i].foc.cmd.target_pos_deg = pos_init[i];
                 }
             }
         }
@@ -1317,10 +1327,14 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         const char *p = s + 4;
         uint32_t mask = parse_axis_mask(&p);
         if (mask == 0U) { mask = 3U; }
-        __disable_irq();
         for (unsigned i = 0U; i < 2U; ++i) {
             if (mask & (1U << i)) {
                 foc_observer_zero_position(&g_drv[i].foc.obs);
+            }
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
                 g_drv[i].foc.cmd.target_pos_deg = 0.0f;
                 g_drv[i].foc.cmd.mit_p_des      = 0.0f;
             }

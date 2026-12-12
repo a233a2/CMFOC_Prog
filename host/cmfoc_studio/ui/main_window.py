@@ -19,7 +19,12 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __proto_version__, __release__
-from ..protocol.constants import BoardTelemetry, DEFAULT_UART_BAUD, UART_BAUD_CHOICES
+from ..protocol.constants import (
+    BoardTelemetry,
+    DEFAULT_UART_BAUD,
+    UART_BAUD_CHOICES,
+    parse_board_identity,
+)
 from ..protocol.uart_link import UartLink, list_uart_ports
 from .tabs.calibration_tab import CalibrationTab
 from .tabs.can_tab import CanTab
@@ -44,6 +49,9 @@ class MainWindow(QMainWindow):
         self._uart.stats_updated.connect(self._on_link_stats)
 
         self._last_hud_update = 0.0
+        self._hw_rev: Optional[str] = None
+        self._fw_ver: Optional[str] = None
+        self._mcu_name: Optional[str] = None
         self._build_ui()
         self._refresh_ports()
 
@@ -90,6 +98,11 @@ class MainWindow(QMainWindow):
         ver = QLabel(f"{__release__}")
         ver.setProperty("class", "Pill")
         lay.addWidget(ver)
+
+        self._pill_hw = QLabel("HW: 未连接")
+        self._pill_hw.setProperty("class", "Pill")
+        self._pill_hw.setToolTip("当前连接的驱动板硬件版本（连接后自动识别 CMFOC3.0 / CMFOC3.1）")
+        lay.addWidget(self._pill_hw)
 
         self._cmb_port = QComboBox()
         self._cmb_port.setFixedWidth(185)
@@ -156,17 +169,56 @@ class MainWindow(QMainWindow):
             if port:
                 self._uart.connect_port(port, baud)
 
+    @staticmethod
+    def _set_pill_class(pill: QLabel, cls: str) -> None:
+        if pill.property("class") != cls:
+            pill.setProperty("class", cls)
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
+
+    def _update_hw_badge(self, hw: Optional[str], connected: bool) -> None:
+        base_title = f"CMFOC Studio  ·  {__release__}  (Proto v{__proto_version__})"
+        if not connected:
+            self._pill_hw.setText("HW: 未连接")
+            self._pill_hw.setToolTip("当前连接的驱动板硬件版本（连接后自动识别 CMFOC3.0 / CMFOC3.1）")
+            self._set_pill_class(self._pill_hw, "Pill")
+            self.setWindowTitle(base_title)
+            return
+        if not hw:
+            self._pill_hw.setText("HW: 识别中...")
+            self._pill_hw.setToolTip("正在读取驱动板硬件版本...")
+            self._set_pill_class(self._pill_hw, "Pill")
+            self.setWindowTitle(base_title)
+            return
+
+        self._pill_hw.setText(hw)
+        cls = "PillHw31" if "3.1" in hw else "PillHw30"
+        self._set_pill_class(self._pill_hw, cls)
+        tip_parts = [f"硬件版本: {hw}"]
+        if self._fw_ver:
+            tip_parts.append(f"固件: v{self._fw_ver}")
+        if self._mcu_name:
+            tip_parts.append(f"MCU: {self._mcu_name}")
+        self._pill_hw.setToolTip("  |  ".join(tip_parts))
+        self.setWindowTitle(f"CMFOC Studio  ·  {hw}  ·  {__release__}  (Proto v{__proto_version__})")
+
     def _on_uart_conn(self, ok: bool, msg: str) -> None:
         self._btn_conn.setText("断开" if ok else "连接")
         self._pill_link.setText(msg)
         cls = "PillOk" if ok else "Pill"
-        self._pill_link.setProperty("class", cls)
-        self._pill_link.style().unpolish(self._pill_link)
-        self._pill_link.style().polish(self._pill_link)
+        self._set_pill_class(self._pill_link, cls)
         self.tab_con.append_line(f"[LINK] {msg}")
+        self._hw_rev = None
+        self._fw_ver = None
+        self._mcu_name = None
         if ok:
+            self._update_hw_badge(None, connected=True)
             # Query board identity, parameters, CAN state, then start binary telemetry stream
             QTimer.singleShot(80, self._init_handshake)
+        else:
+            self._update_hw_badge(None, connected=False)
+            self._pill_vbus.setText("24V --")
+            self._pill_temp.setText("T --°/--°")
 
     def _init_handshake(self) -> None:
         if not self._uart.is_connected:
@@ -195,6 +247,17 @@ class MainWindow(QMainWindow):
 
     def _on_ascii_line(self, line: str) -> None:
         self.tab_con.append_line(line)
+        ident = parse_board_identity(line)
+        if ident:
+            if "fw" in ident:
+                self._fw_ver = ident["fw"]
+            if "mcu" in ident:
+                self._mcu_name = ident["mcu"]
+            if "hw" in ident:
+                self._hw_rev = ident["hw"]
+                self._update_hw_badge(self._hw_rev, connected=True)
+            elif self._hw_rev:
+                self._update_hw_badge(self._hw_rev, connected=True)
         self.tab_tune.handle_ascii_line(line)
         self.tab_cal.handle_ascii_line(line)
         self.tab_can.handle_ascii_line(line)

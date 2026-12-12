@@ -290,3 +290,22 @@ def analyze_step_response(
         y10=y10,
         y90=y90,
     )
+
+
+def parse_board_identity(line: str) -> dict[str, str]:
+    """Extract hardware/firmware identity tokens (hw, fw, mcu, release, proto) from CLI replies.
+
+    Recognizes ``VERSION ...``, ``BOARD ...``, ``PONG ...``, and ``EVENT BOOT ...`` lines.
+    Returns an empty dict for unrelated lines.
+    """
+    s = line.strip()
+    if not s.startswith(("VERSION ", "BOARD ", "PONG ", "EVENT BOOT")):
+        return {}
+    info: dict[str, str] = {}
+    for tok in s.split()[1:]:
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        if k in ("hw", "fw", "mcu", "release", "proto") and v:
+            info[k] = v
+    return info

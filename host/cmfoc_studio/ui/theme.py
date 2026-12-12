@@ -121,6 +121,28 @@ QLabel.PillFault {{
     color: #FCA5A5;
 }}
 
+QLabel.PillHw30 {{
+    background-color: #0B2538;
+    border: 1px solid #38BDF8;
+    border-radius: 11px;
+    padding: 3px 11px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: #7DD3FC;
+}}
+
+QLabel.PillHw31 {{
+    background-color: #0A2E25;
+    border: 1px solid #10B981;
+    border-radius: 11px;
+    padding: 3px 11px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: #34D399;
+}}
+
 QTabWidget::pane {{
     border: none;
     background-color: {BG_BASE};

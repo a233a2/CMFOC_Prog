@@ -28,6 +28,7 @@ from cmfoc_studio.protocol.constants import (
     TYPE_TELEM_DUAL,
     analyze_step_response,
     crc16_ccitt,
+    parse_board_identity,
     unpack_telem_payload,
 )
 from cmfoc_studio.protocol.uart_link import HybridParser
@@ -144,6 +145,24 @@ class TestProtocols(unittest.TestCase):
         kd_u = (cmd[5] << 4) | (cmd[6] >> 4)
         kd_back = kd_u * r.kd_max / 4095.0
         self.assertAlmostEqual(kd_back, 0.0007, delta=1e-5)
+
+    def test_parse_board_identity(self) -> None:
+        v30 = parse_board_identity(
+            "VERSION release=CMFOC_Prog1.0 fw=1.0.0 proto=1.0 hw=CMFOC3.0 mcu=GD32F527RMT7 core_hz=120000000"
+        )
+        self.assertEqual(v30["hw"], "CMFOC3.0")
+        self.assertEqual(v30["fw"], "1.0.0")
+        self.assertEqual(v30["mcu"], "GD32F527RMT7")
+
+        v31 = parse_board_identity(
+            "BOARD release=CMFOC_Prog1.0 hw=CMFOC3.1 vbus=14.956V flt_ok=1 T1=26.2C T2=26.2C"
+        )
+        self.assertEqual(v31["hw"], "CMFOC3.1")
+
+        pong = parse_board_identity("PONG CMFOC_Prog1.0 proto=1.0 hw=CMFOC3.1")
+        self.assertEqual(pong["hw"], "CMFOC3.1")
+
+        self.assertEqual(parse_board_identity("OK START mask=3"), {})
 
 
 if __name__ == "__main__":
