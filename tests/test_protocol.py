@@ -28,7 +28,9 @@ from cmfoc_studio.protocol.constants import (
     TYPE_TELEM_DUAL,
     analyze_step_response,
     crc16_ccitt,
+    decode_motor_id_warnings,
     parse_board_identity,
+    parse_motor_id_event,
     unpack_telem_payload,
 )
 from cmfoc_studio.protocol.uart_link import HybridParser
@@ -163,6 +165,31 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(pong["hw"], "CMFOC3.1")
 
         self.assertEqual(parse_board_identity("OK START mask=3"), {})
+
+    def test_motor_id_event_parsing(self) -> None:
+        self.assertEqual(STATE_NAMES[10], "MOTOR_ID")
+        st = parse_motor_id_event("EVENT ID_STEP M2 step=2 name=LS rs=7.9950 ls_mh=0.0000 pp=4")
+        self.assertEqual(st["kind"], "ID_STEP")
+        self.assertEqual(st["axis"], "M2")
+        self.assertEqual(st["step"], "2")
+        self.assertAlmostEqual(float(st["rs"]), 7.995, places=3)
+
+        dn = parse_motor_id_event(
+            "EVENT ID_DONE M1 mode=FULL pp=7 pp_auto=0 pp_err=0.000 rs=0.0720 ls_mh=0.0480 "
+            "flux_mwb=0.9400 dt_ns=245.0 kv=838.0 kt=9.87 dir=1 zero=0.0000 cal_err=0.00 "
+            "rec_bw=200 rec_smo_g=2.8 rec_smo_i=0.55 rec_smo_rpm=1100 rec_smo_pll=32 qual=100 warn=0x00"
+        )
+        self.assertEqual(dn["kind"], "ID_DONE")
+        self.assertEqual(dn["axis"], "M1")
+        self.assertAlmostEqual(float(dn["rs"]), 0.072, places=3)
+        self.assertAlmostEqual(float(dn["ls_mh"]), 0.048, places=3)
+        self.assertEqual(decode_motor_id_warnings(0x00), [])
+        self.assertEqual(len(decode_motor_id_warnings(0x05)), 2)
+
+        fl = parse_motor_id_event("EVENT ID_FAIL M1 step=1 code=1 msg=OPEN_PHASE")
+        self.assertEqual(fl["kind"], "ID_FAIL")
+        self.assertEqual(fl["msg"], "OPEN_PHASE")
+        self.assertEqual(parse_motor_id_event("OK START mask=1"), {})
 
 
 if __name__ == "__main__":

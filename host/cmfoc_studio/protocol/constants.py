@@ -28,6 +28,7 @@ STATE_NAMES = {
     7: "FRIC_CAL",
     8: "DT_CAL",
     9: "STEP_CAP",
+    10: "MOTOR_ID",
 }
 
 MODE_NAMES = {
@@ -309,3 +310,33 @@ def parse_board_identity(line: str) -> dict[str, str]:
         if k in ("hw", "fw", "mcu", "release", "proto") and v:
             info[k] = v
     return info
+
+
+MOTOR_ID_WARN_LABELS = {
+    0x01: "受母线/电压限幅，实际辨识电流低于设定值",
+    0x02: "电阻线性拟合残差偏大（请确认电机线接触良好）",
+    0x04: "电感交流信噪比偏低（可适当提高测试电流重测）",
+    0x08: "极对数小数偏差偏大（请确认空载无卡滞且编码器牢固）",
+    0x10: "磁链测量反电动势偏低（< 0.6 V）",
+    0x20: "磁链旋转期编码器转速与电角速度偏差偏大（可能失步）",
+}
+
+
+def decode_motor_id_warnings(warn_mask: int) -> list[str]:
+    return [msg for bit, msg in MOTOR_ID_WARN_LABELS.items() if warn_mask & bit]
+
+
+def parse_motor_id_event(line: str) -> dict[str, str]:
+    """Parse ``EVENT ID_STEP / ID_DONE / ID_FAIL`` lines into a structured dict."""
+    s = line.strip()
+    if not s.startswith(("EVENT ID_STEP ", "EVENT ID_DONE ", "EVENT ID_FAIL ")):
+        return {}
+    parts = s.split()
+    if len(parts) < 3:
+        return {}
+    out: dict[str, str] = {"kind": parts[1], "axis": parts[2]}
+    for tok in parts[3:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out

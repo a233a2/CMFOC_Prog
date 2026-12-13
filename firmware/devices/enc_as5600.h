@@ -22,6 +22,7 @@ typedef struct {
 extern volatile as5600_diag_t g_as5600_diag[2];
 
 void     enc_as5600_init(void);
+void     enc_as5600_read_mask(uint8_t bus_mask, uint16_t raw[2], bool ok[2]);
 void     enc_as5600_read_both(uint16_t raw[2], bool ok[2]);
 bool     enc_as5600_read_diag(unsigned idx);
 unsigned enc_as5600_scan_bus(unsigned idx, uint8_t *idle_pins, uint8_t *addrs, unsigned max_addrs);

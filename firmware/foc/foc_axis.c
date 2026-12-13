@@ -59,6 +59,7 @@ void foc_config_set_defaults(foc_config_t *cfg)
     cfg->cog_gain          = FOC_DEF_COG_GAIN;
     cfg->fric_en           = 0U;
     cfg->dt_en             = 0U;
+    cfg->max_rpm           = FOC_DEF_MAX_RPM;
     cfg->fric_ic_a         = 0.0f;
     cfg->fric_bv_a_per_rpm = 0.0f;
     cfg->fric_vtrans_rpm   = FOC_DEF_FRIC_VTRANS_RPM;
@@ -150,10 +151,19 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
     const bool is_smo = (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
 
     /* Always tick physical observer if present (for shadow ground-truth in SMO mode),
-     * but never trip FAULT_ENC_LOSS when running Sensorless SMO! */
+     * but never trip FAULT_ENC_LOSS during bootstrap (AXIS_BOOTSTRAP), SMO, OPEN,
+     * locked-rotor DT/CUR step, or encoderless/STATIC MOTOR_ID! */
+    const bool locked_cur_state = (t->state == AXIS_BOOTSTRAP) ||
+                                  (t->state == AXIS_DT_CAL) ||
+                                  ((t->state == AXIS_STEP_CAP) &&
+                                   (g_stepcap.axis_idx == ax->axis_idx) &&
+                                   ((g_stepcap.kind == (uint8_t)STEP_KIND_CUR_D) ||
+                                    (g_stepcap.kind == (uint8_t)STEP_KIND_CUR_Q)));
+    const bool enc_required = bridge_active && (!is_smo) && (cmd->mode != MODE_OPEN) &&
+                              (!locked_cur_state) &&
+                              ((t->state != AXIS_MOTOR_ID) || (ax->motor_id.sensored != 0U));
     const axis_fault_t obs_fault = foc_observer_update_2k(
-        e, cfg, raw_12b, read_ok, isr_tick,
-        bridge_active && (!is_smo) && (cmd->mode != MODE_OPEN));
+        e, cfg, raw_12b, read_ok, isr_tick, enc_required);
 
     if (!is_smo && !e->valid) {
         ax->fast.valid = 0U;
@@ -183,7 +193,11 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
         pos_deg          = ((double)turns * 360.0 + (double)th_e * (double)FOC_RAD_TO_DEG) / (double)pp;
         t->smo_stage     = (uint32_t)smo_stage;
         t->smo_emf_mv    = foc_round_i32(emf_v * 1000.0f);
-        t->enc_raw       = e->valid ? e->raw : 0U;
+        /* When no physical encoder is attached, synthesize virtual 12-bit mechanical count from SMO
+         * so Studio's Vector Rotor Dial rotates smoothly in pure sensorless mode! */
+        const float mech_est = foc_wrap_2pi((float)(pos_deg * (double)FOC_DEG_TO_RAD));
+        const uint32_t virt_raw = (uint32_t)(mech_est * (4096.0f / FOC_TWO_PI)) & 0x0FFFU;
+        t->enc_raw       = e->valid ? e->raw : virt_raw;
         t->enc_valid     = (bridge_active && (smo_stage >= (uint8_t)SMO_BLEND)) ? 1U : (e->valid ? 1U : 0U);
         t->enc_cal       = 1U;
         t->enc_dir       = e->valid ? e->dir : 1;
@@ -207,9 +221,13 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
     t->pos_cdeg      = foc_round_d32(pos_deg * 100.0);
     t->pos_ref_cdeg  = foc_round_i32(cmd->target_pos_deg * 100.0f);
 
+    const float max_cmd_rpm = (cfg->max_rpm > 0U) ? (float)cfg->max_rpm : FOC_ABS_MAX_RPM;
     if (bridge_active && ((t->state == AXIS_RUN) || (t->state == AXIS_STEP_CAP)) &&
-        (fabsf(rpm_now) > FOC_OVERSPEED_RPM)) {
-        return FAULT_OVERSPEED;
+        (cfg->max_rpm > 0U)) {
+        const float overspeed_rpm = fmaxf(1.35f * (float)cfg->max_rpm, (float)cfg->max_rpm + 500.0f);
+        if (fabsf(rpm_now) > overspeed_rpm) {
+            return FAULT_OVERSPEED;
+        }
     }
 
     const float iq_lim = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
@@ -237,7 +255,7 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
             t->rpm_ref_c10   = t->rpm_c10;
         } else {
             /* Sensorless closed-loop SPEED mode with automatic zero-crossing reversal */
-            float desired_rpm = foc_clipf(cmd->target_rpm, -FOC_MAX_CMD_RPM, FOC_MAX_CMD_RPM);
+            float desired_rpm = foc_clipf(cmd->target_rpm, -max_cmd_rpm, max_cmd_rpm);
             if (smo_stage == (uint8_t)SMO_BLEND) {
                 /* Hold handoff speed cleanly during 250 ms blend */
                 desired_rpm = dir_f * cfg->smo_handoff_rpm;
@@ -356,12 +374,12 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
             float desired_rads;
             if (cmd->mode == MODE_POS) {
                 const float pos_err_rad = (float)((double)cmd->target_pos_deg - pos_deg) * FOC_DEG_TO_RAD;
-                const float vmax        = foc_clipf(cfg->pos_max_rpm, 5.0f, FOC_MAX_CMD_RPM) * FOC_RPM_TO_RADS;
+                const float vmax        = foc_clipf(cfg->pos_max_rpm, 5.0f, max_cmd_rpm) * FOC_RPM_TO_RADS;
                 /* Position PD: P on angle error, D damps measured velocity (no setpoint kick) */
                 const float raw_vel_cmd = cfg->pos_kp * pos_err_rad - cfg->pos_kd * e->omega_filt;
                 desired_rads            = foc_clipf(raw_vel_cmd, -vmax, vmax);
             } else {
-                desired_rads = foc_clipf(cmd->target_rpm, -FOC_MAX_CMD_RPM, FOC_MAX_CMD_RPM) * FOC_RPM_TO_RADS;
+                desired_rads = foc_clipf(cmd->target_rpm, -max_cmd_rpm, max_cmd_rpm) * FOC_RPM_TO_RADS;
             }
 
             /* Slew-rate limiter */
@@ -451,6 +469,31 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     float id_ref       = 0.0f;
     float iq_ref       = 0.0f;
     bool  voltage_open = false;
+
+    if (t->state == AXIS_MOTOR_ID) {
+        float va = 0.0f, vb = 0.0f;
+        float id_m = 0.0f, iq_m = 0.0f, vd_m = 0.0f, vq_m = 0.0f, th_m = 0.0f;
+        bool mid_ok = false, mid_fail = false;
+        const axis_fault_t mf = foc_motor_id_step_20k(
+            ax, iu, iv, ia, ib, vbus, &va, &vb,
+            &id_m, &iq_m, &vd_m, &vq_m, &th_m, &mid_ok, &mid_fail);
+        t->id_ma        = (int32_t)(1000.0f * id_m);
+        t->iq_ma        = (int32_t)(1000.0f * iq_m);
+        t->iq_ref_ma    = 0;
+        t->vd_mv        = (int32_t)(1000.0f * vd_m);
+        t->vq_mv        = (int32_t)(1000.0f * vq_m);
+        t->theta_e_mrad = (int32_t)(th_m * 1000.0f);
+        if (mf != FAULT_NONE) { return mf; }
+        if (mid_ok || mid_fail) {
+            if (done_evt != NULL) {
+                *done_evt = mid_ok ? FOC_EVT_MID_DONE : FOC_EVT_MID_FAIL;
+            }
+            duty->u = duty->v = duty->w = 0.5f;
+            return FAULT_NONE;
+        }
+        apply_svpwm(t, va, vb, vbus, duty);
+        return FAULT_NONE;
+    }
 
     if (t->state == AXIS_ENC_CAL) {
         if (!e->valid) { return FAULT_ENC_LOSS; }
@@ -575,15 +618,26 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
             }
         } else {
             const foc_fast_link_t *fl = &ax->fast;
-            if (!fl->valid)      { return FAULT_ENC_LOSS; }
-            if (!fl->calibrated) { return FAULT_ENC_CAL;  }
-
-            const uint32_t age_ticks = isr_tick - fl->sample_tick;
-            const float dt_extrap    = fminf((float)age_ticks * BSP_PWM_DT_S, 0.002f) +
-                                       foc_clipf(cfg->enc_lag_us, 0.0f, 1500.0f) * 1.0e-6f;
-            const float mech_now     = fl->frac_rad + fl->pll_omega * dt_extrap;
-            theta_e                  = foc_wrap_pi((float)fl->dir * pp * mech_now + fl->elec_zero);
-            omega_e                  = pp * fl->omega_filt;
+            const bool locked_cur_op = (t->state == AXIS_DT_CAL) ||
+                                       ((t->state == AXIS_STEP_CAP) &&
+                                        ((g_stepcap.kind == (uint8_t)STEP_KIND_CUR_D) ||
+                                         (g_stepcap.kind == (uint8_t)STEP_KIND_CUR_Q)));
+            float mech_now = 0.0f;
+            if (fl->valid && fl->calibrated) {
+                const uint32_t age_ticks = isr_tick - fl->sample_tick;
+                const float dt_extrap    = fminf((float)age_ticks * BSP_PWM_DT_S, 0.002f) +
+                                           foc_clipf(cfg->enc_lag_us, 0.0f, 1500.0f) * 1.0e-6f;
+                mech_now                 = fl->frac_rad + fl->pll_omega * dt_extrap;
+                theta_e                  = foc_wrap_pi((float)fl->dir * pp * mech_now + fl->elec_zero);
+                omega_e                  = pp * fl->omega_filt;
+            } else if (locked_cur_op) {
+                /* Locked-rotor Deadtime ID & 20 kHz Current Step work cleanly without an encoder */
+                theta_e = 0.0f;
+                omega_e = 0.0f;
+            } else {
+                if (!fl->valid) { return FAULT_ENC_LOSS; }
+                return FAULT_ENC_CAL;
+            }
 
             const float iq_lim = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
             if (t->state == AXIS_DT_CAL) {
@@ -636,11 +690,25 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
         const float vd_ff = ff * (-omega_e * cfg->ls_h * iq_ref);
         const float vq_ff = ff * (omega_e * cfg->ls_h * id_ref + omega_e * cfg->flux_wb);
 
+        /* Low-R SMO open-loop I/f hybrid passive damping:
+         * Stiff d-axis locks synchronous flux while soft ~8 Hz q-axis preserves natural stator-R
+         * electromagnetic damping so ultra-low-R / 2000+ KV rotors never hunt or slip before SMO_BLEND! */
+        const bool smo_if_damp = (t->state == AXIS_RUN) &&
+                                 (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO) &&
+                                 (cfg->rs_ohm < 1.0f) &&
+                                 ((ax->smo.stage == (uint8_t)SMO_RAMP) || (ax->smo.stage == (uint8_t)SMO_ACQ));
+        float kp_q = kp_i;
+        float ki_q = ki_i;
+        if (smo_if_damp) {
+            ki_q = foc_clipf(60.0f * cfg->rs_ohm, 8.0f, 400.0f);
+            kp_q = (fabsf(iq) > (0.85f * fmaxf(fabsf(id_ref), 0.30f))) ? (0.5f * kp_i) : 0.0f;
+        }
+
         const float trial_id = ax->id_int + (ki_i * BSP_PWM_DT_S) * err_d;
-        const float trial_iq = ax->iq_int + (ki_i * BSP_PWM_DT_S) * err_q;
+        const float trial_iq = ax->iq_int + (ki_q * BSP_PWM_DT_S) * err_q;
 
         vd = trial_id + kp_i * err_d + vd_ff;
-        vq = trial_iq + kp_i * err_q + vq_ff;
+        vq = trial_iq + kp_q * err_q + vq_ff;
 
         const float v_norm = sqrtf(vd * vd + vq * vq);
         if (v_norm > v_max) {
@@ -697,7 +765,7 @@ const char *foc_state_name(uint32_t st)
 {
     static const char *const names[] = {
         "CAL_ADC", "READY", "BOOT", "ENC_CAL", "RUN", "FAULT",
-        "COG_CAL", "FRIC_CAL", "DT_CAL", "STEP_CAP"
+        "COG_CAL", "FRIC_CAL", "DT_CAL", "STEP_CAP", "MOTOR_ID"
     };
     return (st < (sizeof(names) / sizeof(names[0]))) ? names[st] : "?";
 }

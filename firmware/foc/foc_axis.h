@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "foc_motor_id.h"
 #include "foc_smo.h"
 #include "foc_types.h"
 
@@ -29,8 +30,10 @@ typedef struct {
 #define FOC_EVT_DT_DONE     5U
 #define FOC_EVT_DT_FAIL     6U
 #define FOC_EVT_STEP_DONE   7U
+#define FOC_EVT_MID_DONE    8U
+#define FOC_EVT_MID_FAIL    9U
 
-typedef struct {
+typedef struct foc_axis_s {
     uint8_t         axis_idx;
     foc_config_t    cfg;
     foc_command_t   cmd;
@@ -44,6 +47,9 @@ typedef struct {
 
     /* Phase 4 per-axis Sensorless SMO + PLL state */
     foc_smo_t       smo;
+
+    /* Phase 5 automated motor parameter identification state */
+    foc_motor_id_t  motor_id;
 
     /* 20 kHz dq current PI */
     float           id_int;

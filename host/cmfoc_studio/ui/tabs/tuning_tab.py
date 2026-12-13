@@ -13,12 +13,15 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
+
+from ..widgets.motor_id_dialog import MotorIdDialog
 
 
 def _parse_kv(line: str) -> Dict[str, str]:
@@ -34,6 +37,7 @@ class TuningTab(QWidget):
         self._hard_iq_a = 2.0
         self._hard_v_v = 12.0
         self._hard_ocp_ma = 3500
+        self._id_dialog: Optional[MotorIdDialog] = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -162,8 +166,13 @@ class TuningTab(QWidget):
         btn_motor.clicked.connect(self._apply_motor)
         btn_sensor = QPushButton("切换反馈源")
         btn_sensor.clicked.connect(self._apply_sensor)
+        btn_autoid = QPushButton("🔍 自动辨识电机")
+        btn_autoid.setObjectName("PrimaryBtn")
+        btn_autoid.setToolTip("一键全自动/静止辨识陌生电机的 Rs、Ls、极对数 PP、磁链 Flux 与推荐控制参数")
+        btn_autoid.clicked.connect(self._open_motor_id_wizard)
         row.addWidget(btn_motor)
         row.addWidget(btn_sensor)
+        row.addWidget(btn_autoid)
         row.addStretch(1)
         lay.addLayout(row)
         return f
@@ -254,7 +263,7 @@ class TuningTab(QWidget):
         self._spn_poskd.setValue(0.0)
 
         self._spn_posmax = QDoubleSpinBox()
-        self._spn_posmax.setRange(5.0, 1500.0)
+        self._spn_posmax.setRange(5.0, 30000.0)
         self._spn_posmax.setDecimals(1)
         self._spn_posmax.setSuffix(" RPM")
         self._spn_posmax.setValue(300.0)
@@ -308,6 +317,17 @@ class TuningTab(QWidget):
         self._spn_lag.setSuffix(" µs")
         self._spn_lag.setValue(250.0)
 
+        self._spn_maxrpm = QSpinBox()
+        self._spn_maxrpm.setRange(0, 60000)
+        self._spn_maxrpm.setSingleStep(100)
+        self._spn_maxrpm.setSuffix(" RPM")
+        self._spn_maxrpm.setSpecialValueText("不限速 (0)")
+        self._spn_maxrpm.setValue(0)
+        self._spn_maxrpm.setToolTip(
+            "0 = 不限速（关闭软件转速限幅与超速保护，仅由母线电压/Vlim 决定极速）；"
+            "填入 60..60000 可开启软限速"
+        )
+
         self._spn_ilim = QDoubleSpinBox()
         self._spn_ilim.setRange(0.05, 2.00)
         self._spn_ilim.setDecimals(2)
@@ -340,6 +360,8 @@ class TuningTab(QWidget):
         g.addWidget(self._spn_lpf, 0, 3)
         g.addWidget(QLabel("采样延时补偿:"), 1, 0)
         g.addWidget(self._spn_lag, 1, 1)
+        g.addWidget(QLabel("最大转速 (0=不限):"), 1, 2)
+        g.addWidget(self._spn_maxrpm, 1, 3)
         g.addWidget(QLabel("运行 Iq 限幅:"), 2, 0)
         g.addWidget(self._spn_ilim, 2, 1)
         g.addWidget(QLabel("电压矢量限幅:"), 2, 2)
@@ -385,7 +407,7 @@ class TuningTab(QWidget):
         self._spn_smo_i.setValue(0.28)
 
         self._spn_smo_rpm = QDoubleSpinBox()
-        self._spn_smo_rpm.setRange(60.0, 800.0)
+        self._spn_smo_rpm.setRange(60.0, 1500.0)
         self._spn_smo_rpm.setDecimals(0)
         self._spn_smo_rpm.setSingleStep(20.0)
         self._spn_smo_rpm.setSuffix(" RPM")
@@ -479,10 +501,15 @@ class TuningTab(QWidget):
 
     def _apply_limits(self) -> None:
         ax = self._axis_token()
+        mr = self._spn_maxrpm.value()
+        if 0 < mr < 60:
+            mr = 60
+            self._spn_maxrpm.setValue(60)
         self._send(
             f"LIMIT {ax} {self._spn_ilim.value():.2f} {self._spn_vlim.value():.1f} "
-            f"{self._spn_ocp.value()} {self._spn_cala.value():.2f}"
+            f"{self._spn_ocp.value()} {self._spn_cala.value():.2f} {mr}"
         )
+        self._send("PARAMS ALL")
 
     def _apply_all(self) -> None:
         self._apply_current()
@@ -492,11 +519,42 @@ class TuningTab(QWidget):
         self._apply_limits()
         self._send("PARAMS ALL")
 
+    def _open_motor_id_wizard(self) -> None:
+        idx = self._cmb_axis.currentIndex()
+        if idx == 2:
+            QMessageBox.information(
+                self,
+                "请选择单轴辨识",
+                "自动辨识每次仅针对单路电机执行（保护限流电源与排查单轴参数）。\n"
+                "请在左上角「目标轴」选择 M1 或 M2 后再启动自动辨识。",
+            )
+            return
+        axis = 1 if idx == 0 else 2
+        sensor = str(self._cmb_sensor.currentData() or "AS5600")
+        cur_params = {
+            "pp": float(self._spn_pp.value()),
+            "rs": float(self._spn_rs.value()),
+            "ls_mh": float(self._spn_ls.value()),
+            "flux_mwb": float(self._spn_flux.value()),
+            "curbw": float(self._spn_curbw.value()),
+            "smo_g": float(self._spn_smo_g.value()),
+            "smo_rpm": float(self._spn_smo_rpm.value()),
+        }
+        max_itest = min(self._hard_iq_a * 0.90, max(self._spn_ocp.value() * 0.00055, 0.25))
+        dlg = MotorIdDialog(axis, sensor, cur_params, max_itest, self._send, self)
+        self._id_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._id_dialog = None
+
     def _restore_defaults(self) -> None:
         self._send(f"DEFAULTS {self._axis_token()}")
         self._send("PARAMS ALL")
 
     def handle_ascii_line(self, line: str) -> None:
+        if self._id_dialog is not None:
+            self._id_dialog.handle_ascii_line(line)
         if line.startswith("BOARD "):
             kv = _parse_kv(line)
             if "hard_iq" in kv:
@@ -567,6 +625,8 @@ class TuningTab(QWidget):
                     self._spn_ocp.setValue(int(kv["ocp"]))
                 if "calA" in kv:
                     self._spn_cala.setValue(float(kv["calA"]))
+                if "maxrpm" in kv:
+                    self._spn_maxrpm.setValue(int(kv["maxrpm"]))
                 if "ff" in kv:
                     self._chk_ff.setChecked(kv["ff"] != "0")
                 if "smo_g" in kv:

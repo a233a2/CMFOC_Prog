@@ -68,6 +68,7 @@ typedef struct {
     uint32_t bad_lock;
     float    open_theta;
     float    open_omega;
+    float    open_omega_start;
     float    blend_offset;
     float    handoff_omega_e;
     float    e_lock_v;

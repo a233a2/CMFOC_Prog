@@ -16,7 +16,8 @@
 #define SMO_LOST_LOCK_TICKS     BSP_MS_TO_PWM_TICKS(90U)
 
 #define SMO_EMF_LPF_HZ          200.0f
-#define SMO_MAX_OMEGA_E         2500.0f /* ~3400 RPM @ PP=7 */
+#define SMO_EMF_LPF_HIGH_KV_HZ  450.0f
+#define SMO_MAX_OMEGA_E         15000.0f /* ~20460 RPM @ PP=7 (20 kHz PWM electrical ceiling) */
 
 const char *foc_smo_stage_name(uint32_t stage)
 {
@@ -45,10 +46,11 @@ void foc_smo_sync_model(foc_smo_t *s, const foc_config_t *cfg)
     const float min_bnd = (g_val * gain) / fmaxf(f_val - 0.15f, 0.15f);
     const float bnd     = fmaxf(0.18f, min_bnd);
 
-    const float wc = FOC_TWO_PI * SMO_EMF_LPF_HZ;
+    const float lpf_hz = (flux < 0.0020f) ? SMO_EMF_LPF_HIGH_KV_HZ : SMO_EMF_LPF_HZ;
+    const float wc = FOC_TWO_PI * lpf_hz;
     const float tw = BSP_PWM_DT_S * wc;
 
-    const float handoff_rpm = foc_clipf(cfg->smo_handoff_rpm, 60.0f, 800.0f);
+    const float handoff_rpm = foc_clipf(cfg->smo_handoff_rpm, 60.0f, 1500.0f);
     const float handoff_we  = handoff_rpm * FOC_RPM_TO_RADS * pp;
 
     s->obs_f           = f_val;
@@ -72,12 +74,14 @@ void foc_smo_request_reversal(foc_smo_t *s, const foc_config_t *cfg, int8_t new_
 {
     foc_smo_sync_model(s, cfg);
     s->dir                = (new_dir < 0) ? -1 : 1;
+    /* Bumpless I/f trajectory through zero speed from current omega/angle (no braking spike!) */
     s->stage              = (uint8_t)SMO_RAMP;
     s->age                = 0U;
     s->good_lock          = 0U;
     s->bad_lock           = 0U;
     s->open_theta         = s->theta_est;
-    s->open_omega         = 0.0f;
+    s->open_omega_start   = s->pll_omega;
+    s->open_omega         = s->pll_omega;
     s->blend_offset       = 0.0f;
     s->blend_seeded_outer = 0U;
 }
@@ -188,22 +192,43 @@ axis_fault_t foc_smo_step_20k(foc_smo_t *s,
     const float emf = sqrtf(ea * ea + eb * eb);
     s->emf_mag      = emf;
 
-    /* During I/f ramp & acquire, compute open-loop rotating frame */
+    /* During I/f ramp & acquire, compute open-loop rotating frame.
+     * Scale I/f ramp duration with handoff_omega_e (~50 Hz/s max) so 2000+ KV low-Kt motors never slip! */
     const float dir_f      = (float)s->dir;
     const float target_we  = dir_f * s->handoff_omega_e;
+    const float dyn_ms     = foc_clipf((s->handoff_omega_e / (50.0f * FOC_TWO_PI)) * 1000.0f, 700.0f, 3500.0f);
+    const uint32_t if_ticks = (uint32_t)(dyn_ms * (float)(BSP_PWM_HZ / 1000U));
+    const bool  is_rev     = ((s->open_omega_start * dir_f) < -10.0f);
+    const uint32_t rev_dec = BSP_MS_TO_PWM_TICKS(450U);
+    const uint32_t rev_hld = BSP_MS_TO_PWM_TICKS(220U);
+    const uint32_t ramp_ticks = is_rev ? (rev_dec + rev_hld + if_ticks) : if_ticks;
     if ((s->stage == (uint8_t)SMO_RAMP) || (s->stage == (uint8_t)SMO_ACQ) ||
         (s->stage == (uint8_t)SMO_BLEND)) {
-        const float ramp = (s->stage == (uint8_t)SMO_RAMP)
-                         ? foc_clipf((float)s->age / (float)SMO_IF_RAMP_TICKS, 0.0f, 1.0f)
-                         : 1.0f;
-        s->open_omega = target_we * ramp;
+        if (s->stage != (uint8_t)SMO_RAMP) {
+            s->open_omega = target_we;
+        } else if (!is_rev) {
+            const float ramp = foc_clipf((float)s->age / (float)if_ticks, 0.0f, 1.0f);
+            s->open_omega = target_we * ramp;
+        } else if (s->age < rev_dec) {
+            /* Reversal phase 1: smooth synchronous decel from current speed to 0 */
+            const float r = (float)s->age / (float)rev_dec;
+            s->open_omega = s->open_omega_start * (1.0f - r);
+        } else if (s->age < (rev_dec + rev_hld)) {
+            /* Reversal phase 2: brief zero-speed hold to damp rotor swing before relaunch */
+            s->open_omega = 0.0f;
+        } else {
+            /* Reversal phase 3: standard clean I/f launch from standstill into new direction */
+            const float r = foc_clipf((float)(s->age - rev_dec - rev_hld) / (float)if_ticks, 0.0f, 1.0f);
+            s->open_omega = target_we * r;
+        }
         s->open_theta = foc_wrap_pi(s->open_theta + BSP_PWM_DT_S * s->open_omega);
 
-        /* Seed PLL during initial low-EMF portion of I/f ramp (< 35%) */
-        if ((s->stage == (uint8_t)SMO_RAMP) && (ramp < 0.35f)) {
+        /* Seed PLL during initial low-EMF / zero-crossing portion of I/f ramp */
+        if ((s->stage == (uint8_t)SMO_RAMP) && ((dir_f * s->open_omega) < (0.35f * s->handoff_omega_e))) {
+            const float seed_w = ((dir_f * s->open_omega) > 0.0f) ? s->open_omega : 0.0f;
             s->pll_theta = s->open_theta;
-            s->pll_int   = s->open_omega;
-            s->pll_omega = s->open_omega;
+            s->pll_int   = seed_w;
+            s->pll_omega = seed_w;
         }
     }
 
@@ -229,9 +254,15 @@ axis_fault_t foc_smo_step_20k(foc_smo_t *s,
     }
     s->pll_theta = foc_wrap_pi(s->pll_theta + BSP_PWM_DT_S * s->pll_omega);
 
-    /* Tustin back-EMF LPF phase-lag compensation (accurate fast atan approximation) */
-    const float x_lag    = s->pll_omega / s->emf_wc;
-    const float lag_rad  = x_lag / (1.0f + 0.28f * x_lag * x_lag);
+    /* Tustin back-EMF LPF phase-lag compensation: full-range 4-cycle FPU atan (<0.27 deg error for all x!) */
+    const float x_lag = s->pll_omega / s->emf_wc;
+    float lag_rad;
+    if (fabsf(x_lag) <= 1.0f) {
+        lag_rad = x_lag / (1.0f + 0.28f * x_lag * x_lag);
+    } else {
+        const float half_pi = (x_lag > 0.0f) ? (0.5f * FOC_PI) : (-0.5f * FOC_PI);
+        lag_rad = half_pi - x_lag / (x_lag * x_lag + 0.28f);
+    }
     const float theta_est = foc_wrap_pi(s->pll_theta + lag_rad);
 
     /* Exact multi-turn electrical wrap counter (pure float/int32 in 20 kHz ISR) */
@@ -249,9 +280,8 @@ axis_fault_t foc_smo_step_20k(foc_smo_t *s,
     if (s->stage == (uint8_t)SMO_RAMP) {
         /* Pure d-axis I/f rotating flux lock + smooth electronic damper winding:
          * id=i_start locks rotor synchronously while iq_damp damps low-inertia hunting! */
-        const float ramp     = foc_clipf((float)s->age / (float)SMO_IF_RAMP_TICKS, 0.0f, 1.0f);
         const float omega_m0 = s->open_omega * inv_pp;
-        const float iq_damp  = (ramp >= 0.35f)
+        const float iq_damp  = ((cfg->rs_ohm >= 1.0f) && ((dir_f * s->open_omega) >= (0.35f * s->handoff_omega_e)))
             ? foc_clipf(0.004f * (omega_m0 - s->omega_m_filt), -0.35f * i_start, 0.35f * i_start)
             : 0.0f;
         *id_ref_out  = i_start;
@@ -259,7 +289,7 @@ axis_fault_t foc_smo_step_20k(foc_smo_t *s,
         *theta_e_out = s->open_theta;
         *omega_e_out = s->open_omega;
 
-        if (s->age >= SMO_IF_RAMP_TICKS) {
+        if (s->age >= ramp_ticks) {
             s->stage     = (uint8_t)SMO_ACQ;
             s->age       = 0U;
             s->good_lock = 0U;

@@ -32,6 +32,7 @@ static const i2c_hw_t g_hw[2] = {
 };
 
 volatile as5600_diag_t g_as5600_diag[2];
+static uint8_t         g_fail_streak[2];
 
 static inline uint32_t us_to_cycles(uint32_t us)
 {
@@ -233,11 +234,11 @@ void enc_as5600_init(void)
 }
 
 /* Concurrent non-blocking-style dual-bus read:
- * Explicit Write(0x0C) + Repeated-START + 2-byte POAP Read on I2C0 & I2C1 in parallel.
- * Prevents AS5600 register pointer desync/byte-swap after EMI disturbance. */
-enum { RS_WSTART, RS_WADDR, RS_WREG, RS_RSTART, RS_RADDR, RS_DATA, RS_DONE, RS_ERR };
+ * Explicit Write(0x0C) + Repeated-START + 2-byte POAP Read on enabled buses (bus_mask bit0=I2C0, bit1=I2C1).
+ * Skipped buses incur zero I2C traffic and zero restart_bus() overhead (critical for pure sensorless mode). */
+enum { RS_WSTART, RS_WADDR, RS_WREG, RS_RSTART, RS_RADDR, RS_DATA, RS_DONE, RS_ERR, RS_SKIP };
 
-void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
+void enc_as5600_read_mask(uint8_t bus_mask, uint16_t raw[2], bool ok[2])
 {
     uint8_t st[2];
     const uint32_t start  = bsp_dwt_cycles();
@@ -247,6 +248,10 @@ void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
         const uint32_t i2c = g_hw[k].i2c;
         ok[k]  = false;
         raw[k] = 0U;
+        if ((bus_mask & (1U << k)) == 0U) {
+            st[k] = RS_SKIP;
+            continue;
+        }
         if ((I2C_STAT1(i2c) & I2C_STAT1_I2CBSY) != 0U) {
             st[k] = RS_ERR;
             continue;
@@ -259,7 +264,7 @@ void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
     for (;;) {
         unsigned busy = 0U;
         for (unsigned k = 0U; k < 2U; ++k) {
-            if ((st[k] == RS_DONE) || (st[k] == RS_ERR)) { continue; }
+            if ((st[k] == RS_DONE) || (st[k] == RS_ERR) || (st[k] == RS_SKIP)) { continue; }
             const uint32_t i2c = g_hw[k].i2c;
             const uint32_t s   = I2C_STAT0(i2c);
             if ((s & I2C_ERR_FLAGS) != 0U) { st[k] = RS_ERR; continue; }
@@ -324,16 +329,21 @@ void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
         if (busy == 0U) { break; }
         if ((uint32_t)(bsp_dwt_cycles() - start) >= budget) {
             for (unsigned k = 0U; k < 2U; ++k) {
-                if (st[k] != RS_DONE) { st[k] = RS_ERR; }
+                if ((st[k] != RS_DONE) && (st[k] != RS_SKIP)) { st[k] = RS_ERR; }
             }
             break;
         }
     }
 
     for (unsigned k = 0U; k < 2U; ++k) {
+        if (st[k] == RS_SKIP) {
+            continue;
+        }
         if (st[k] == RS_DONE) {
             ok[k] = true;
             ++g_as5600_diag[k].ok;
+            g_as5600_diag[k].present = 1U;
+            g_fail_streak[k]         = 0U;
         } else {
             const i2c_hw_t *b = &g_hw[k];
             g_as5600_diag[k].last_stat0 = I2C_STAT0(b->i2c);
@@ -341,7 +351,14 @@ void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
             g_as5600_diag[k].last_pins  = ((GPIO_ISTAT(GPIOB) & b->scl) ? 2U : 0U) |
                                           ((GPIO_ISTAT(GPIOB) & b->sda) ? 1U : 0U);
             ++g_as5600_diag[k].fail;
+            if (g_fail_streak[k] < 25U) { ++g_fail_streak[k]; }
+            if (g_fail_streak[k] >= 20U) { g_as5600_diag[k].present = 0U; }
             restart_bus(k);
         }
     }
+}
+
+void enc_as5600_read_both(uint16_t raw[2], bool ok[2])
+{
+    enc_as5600_read_mask(0x03U, raw, ok);
 }

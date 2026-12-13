@@ -17,6 +17,7 @@
 #include "foc_axis.h"
 #include "foc_comp.h"
 #include "foc_math.h"
+#include "foc_motor_id.h"
 #include "foc_observer.h"
 #include "foc_smo.h"
 #include "foc_stepcap.h"
@@ -37,6 +38,7 @@
 #define PENDING_FRICCAL     6U
 #define PENDING_DTCAL       7U
 #define PENDING_STEPCAP     8U
+#define PENDING_MOTORID     9U
 
 typedef struct {
     uint32_t     magic;
@@ -298,6 +300,9 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
         } else if (act == PENDING_STEPCAP) {
             d->pending = PENDING_NONE;
             begin_bootstrap(d, AXIS_STEP_CAP);
+        } else if (act == PENDING_MOTORID) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_MOTOR_ID);
         } else if (act == PENDING_START) {
             d->pending = PENDING_NONE;
             begin_bootstrap(d, AXIS_RUN);
@@ -733,7 +738,7 @@ static void reply_params(unsigned i)
         "PARAMS M%u mode=%s sensor=%s pp=%u rs=%.3f ls_mh=%.3f flux_mwb=%.3f "
         "curmode=%s curbw=%.1f curkp=%.4f curki=%.1f spdkp=%.5f spdki=%.4f "
         "poskp=%.2f poskd=%.4f posmax=%.1f accel=%.0f pllbw=%.1f lpf=%.1f lag=%.0f "
-        "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f ff=%u openvq=%.2f openrpm=%.1f "
+        "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f maxrpm=%u ff=%u openvq=%.2f openrpm=%.1f "
         "smo_g=%.1f smo_i=%.2f smo_rpm=%.0f smo_pll=%.0f abz_cpr=%lu\r\n",
         i + 1U, foc_mode_name((uint32_t)m->mode), sensor_type_name(c->sensor_type),
         (unsigned)c->pole_pairs, (double)c->rs_ohm, (double)(c->ls_h * 1000.0f),
@@ -744,7 +749,7 @@ static void reply_params(unsigned i)
         (double)c->pos_kp, (double)c->pos_kd, (double)c->pos_max_rpm,
         (double)c->accel_rpm_s, (double)c->pll_bw_hz, (double)c->spd_lpf_hz,
         (double)c->enc_lag_us, (double)c->iq_limit_a, (double)c->vlim_v,
-        (unsigned long)c->ocp_ma, (double)c->cal_current_a, (unsigned)c->ff_enable,
+        (unsigned long)c->ocp_ma, (double)c->cal_current_a, (unsigned)c->max_rpm, (unsigned)c->ff_enable,
         (double)m->open_vq_v, (double)m->open_rpm,
         (double)c->smo_gain_v, (double)c->smo_i_start_a,
         (double)c->smo_handoff_rpm, (double)c->smo_pll_bw_hz,
@@ -842,7 +847,11 @@ static void handle_step_cli(const char *arg)
         return;
     }
     const unsigned ax = (mask == 1U) ? 0U : 1U;
-    if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
+    if (g_board.ax[ax].state != AXIS_READY) {
+        (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_READY(%s)\r\n", ax + 1U, foc_state_name(g_board.ax[ax].state));
+        (void)bsp_uart_puts(reply);
+        return;
+    }
     if (g_stepcap.active) { (void)bsp_uart_puts("ERR STEP_BUSY\r\n"); return; }
 
     p = skip_ws(p);
@@ -867,6 +876,7 @@ static void handle_step_cli(const char *arg)
                        ax + 1U, is_q ? "CURQ" : "CUR_D", (double)amp, (unsigned)g_stepcap.total_samples);
         (void)bsp_uart_puts(reply);
     } else if (strncmp(p, "SPD ", 4U) == 0) {
+        if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
         char *ep = NULL;
         const float base = strtof(p + 4, &ep);
         const float targ = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
@@ -1044,7 +1054,7 @@ static void handle_tune_cli(const char *arg)
             if (mask & (1U << i)) {
                 g_drv[i].foc.cfg.pos_kp = kp;
                 g_drv[i].foc.cfg.pos_kd = kd;
-                if ((vmax >= 5.0f) && (vmax <= FOC_MAX_CMD_RPM)) { g_drv[i].foc.cfg.pos_max_rpm = vmax; }
+                if ((vmax >= 5.0f) && (vmax <= FOC_ABS_MAX_RPM)) { g_drv[i].foc.cfg.pos_max_rpm = vmax; }
             }
         }
         __enable_irq();
@@ -1197,11 +1207,20 @@ static void handle_cli(char *cmd, uint32_t now_ms)
                     (void)bsp_uart_puts(reply);
                     return;
                 }
-            } else if ((m != MODE_OPEN) && (m != MODE_OFF) && (!g_drv[i].foc.obs.calibrated)) {
-                (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_CALIBRATED (run CAL %u)\r\n",
-                               i + 1U, i + 1U);
-                (void)bsp_uart_puts(reply);
-                return;
+            } else if ((m != MODE_OPEN) && (m != MODE_OFF)) {
+                if (!g_drv[i].foc.obs.valid) {
+                    (void)snprintf(reply, sizeof(reply),
+                        "ERR M%u NO_ENCODER (connect encoder or run SENSOR %u SENSORLESS)\r\n",
+                        i + 1U, i + 1U);
+                    (void)bsp_uart_puts(reply);
+                    return;
+                }
+                if (!g_drv[i].foc.obs.calibrated) {
+                    (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_CALIBRATED (run CAL %u)\r\n",
+                                   i + 1U, i + 1U);
+                    (void)bsp_uart_puts(reply);
+                    return;
+                }
             }
         }
         for (unsigned i = 0U; i < 2U; ++i) {
@@ -1294,15 +1313,17 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         const char *p = s + 4;
         const uint32_t mask = parse_axis_mask(&p);
         const float rpm = strtof(p, NULL);
-        if ((mask == 0U) || (fabsf(rpm) > FOC_MAX_CMD_RPM)) {
+        if ((mask == 0U) || !isfinite(rpm) || (fabsf(rpm) > FOC_ABS_MAX_RPM)) {
             (void)bsp_uart_puts("ERR RPM <1|2|ALL> <rpm>\r\n");
             return;
         }
         __disable_irq();
         for (unsigned i = 0U; i < 2U; ++i) {
             if (mask & (1U << i)) {
+                const uint16_t lim = g_drv[i].foc.cfg.max_rpm;
+                const float r_cmd  = (lim > 0U) ? foc_clipf(rpm, -(float)lim, (float)lim) : rpm;
                 g_drv[i].foc.cmd.mode       = MODE_SPEED;
-                g_drv[i].foc.cmd.target_rpm = rpm;
+                g_drv[i].foc.cmd.target_rpm = r_cmd;
             }
         }
         __enable_irq();
@@ -1458,9 +1479,9 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         const float pll_hz   = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : FOC_DEF_SMO_PLL_BW_HZ;
         if ((mask == 0U) || (gain_v < 0.8f) || (gain_v > 24.0f) ||
             (istart_a < 0.10f) || (istart_a > BSP_HARD_CAL_A) ||
-            (ho_rpm < 60.0f) || (ho_rpm > 800.0f) ||
+            (ho_rpm < 60.0f) || (ho_rpm > 1500.0f) ||
             (pll_hz < 10.0f) || (pll_hz > 200.0f)) {
-            (void)bsp_uart_puts("ERR SMO <1|2|ALL> <gain_V[0.8..24]> <i_start_A[0.1..0.8]> <handoff_rpm[60..800]> [pll_hz[10..200]]\r\n");
+            (void)bsp_uart_puts("ERR SMO <1|2|ALL> <gain_V[0.8..24]> <i_start_A[0.1..0.8]> <handoff_rpm[60..1500]> [pll_hz[10..200]]\r\n");
             return;
         }
         __disable_irq();
@@ -1496,6 +1517,21 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         __enable_irq();
         (void)snprintf(reply, sizeof(reply), "OK ABZ cpr=%lu mask=%lu\r\n", (unsigned long)cpr, (unsigned long)mask);
         (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "MAXRPM ", 7U) == 0) {
+        const char *p = s + 7;
+        const uint32_t mask = parse_axis_mask(&p);
+        const uint32_t mr   = (uint32_t)strtoul(p, NULL, 10);
+        if ((mask == 0U) || ((mr != 0U) && ((mr < 60U) || (mr > 60000U)))) {
+            (void)bsp_uart_puts("ERR MAXRPM <1|2|ALL> <0(unlimited)|60..60000>\r\n");
+            return;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { g_drv[i].foc.cfg.max_rpm = (uint16_t)mr; }
+        }
+        __enable_irq();
+        (void)snprintf(reply, sizeof(reply), "OK MAXRPM=%lu mask=%lu\r\n", (unsigned long)mr, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
     } else if (strncmp(s, "LIMIT ", 6U) == 0) {
         const char *p = s + 6;
         const uint32_t mask = parse_axis_mask(&p);
@@ -1503,9 +1539,12 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         const float iq   = strtof(p, &ep);
         const float vl   = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, &ep) : -1.0f;
         const uint32_t o = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? (uint32_t)strtoul(ep, &ep, 10) : 0U;
-        const float cala = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, NULL) : -1.0f;
-        if ((mask == 0U) || (iq < 0.05f) || (iq > BSP_HARD_IQ_LIM_A)) {
-            (void)bsp_uart_puts("ERR LIMIT <1|2|ALL> <iq_A> [vlim_V] [ocp_mA] [cal_A]\r\n");
+        const float cala = ((ep != NULL) && (*skip_ws(ep) != '\0')) ? strtof(ep, &ep) : -1.0f;
+        const bool has_mr = (ep != NULL) && (*skip_ws(ep) != '\0');
+        const uint32_t mr = has_mr ? (uint32_t)strtoul(ep, NULL, 10) : 0U;
+        if ((mask == 0U) || (iq < 0.05f) || (iq > BSP_HARD_IQ_LIM_A) ||
+            (has_mr && (mr != 0U) && ((mr < 60U) || (mr > 60000U)))) {
+            (void)bsp_uart_puts("ERR LIMIT <1|2|ALL> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm(0=unlimited)]\r\n");
             return;
         }
         __disable_irq();
@@ -1515,10 +1554,13 @@ static void handle_cli(char *cmd, uint32_t now_ms)
                 if ((vl >= 1.0f) && (vl <= BSP_HARD_VLIM_V)) { g_drv[i].foc.cfg.vlim_v = vl; }
                 if ((o >= 300U) && (o <= BSP_HARD_OCP_MA))   { g_drv[i].foc.cfg.ocp_ma = o; }
                 if ((cala >= 0.15f) && (cala <= BSP_HARD_CAL_A)) { g_drv[i].foc.cfg.cal_current_a = cala; }
+                if (has_mr) { g_drv[i].foc.cfg.max_rpm = (uint16_t)mr; }
             }
         }
         __enable_irq();
-        (void)snprintf(reply, sizeof(reply), "OK LIMIT iq=%.2fA mask=%lu\r\n", (double)iq, (unsigned long)mask);
+        (void)snprintf(reply, sizeof(reply), "OK LIMIT iq=%.2fA maxrpm=%lu mask=%lu\r\n",
+                       (double)iq, (unsigned long)(has_mr ? mr : g_drv[(mask == 2U) ? 1U : 0U].foc.cfg.max_rpm),
+                       (unsigned long)mask);
         (void)bsp_uart_puts(reply);
     } else if (strncmp(s, "TUNE ", 5U) == 0) {
         handle_tune_cli(s + 5);
@@ -1719,7 +1761,11 @@ static void handle_cli(char *cmd, uint32_t now_ms)
             return;
         }
         const unsigned ax = (mask == 1U) ? 0U : 1U;
-        if (!check_axis_ready_cal(ax, reply, sizeof(reply))) { return; }
+        if (g_board.ax[ax].state != AXIS_READY) {
+            (void)snprintf(reply, sizeof(reply), "ERR M%u NOT_READY(%s)\r\n", ax + 1U, foc_state_name(g_board.ax[ax].state));
+            (void)bsp_uart_puts(reply);
+            return;
+        }
         g_drv[ax].pending = PENDING_DTCAL;
         (void)snprintf(reply, sizeof(reply), "OK DTCAL M%u STARTED (locked-rotor 6 pts)\r\n", ax + 1U);
         (void)bsp_uart_puts(reply);
@@ -1761,6 +1807,106 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         (void)bsp_uart_puts(reply);
     } else if (strncmp(s, "STEP ", 5U) == 0) {
         handle_step_cli(s + 5);
+    } else if (strncmp(s, "MOTORID ", 8U) == 0) {
+        const char *p = skip_ws(s + 8);
+        if (strncmp(p, "SHOW ", 5U) == 0) {
+            const char *q = p + 5;
+            const uint32_t mask = parse_axis_mask(&q);
+            if ((mask != 1U) && (mask != 2U)) {
+                (void)bsp_uart_puts("ERR MOTORID SHOW <1|2>\r\n");
+                return;
+            }
+            const unsigned ax = (mask == 1U) ? 0U : 1U;
+            const foc_motor_id_t *m = &g_drv[ax].foc.motor_id;
+            if (!m->valid) {
+                (void)bsp_uart_puts("ERR NO_MOTORID_RESULT\r\n");
+                return;
+            }
+            char line[320];
+            (void)snprintf(line, sizeof(line),
+                "EVENT ID_DONE M%u mode=%s pp=%u pp_auto=%u pp_err=%.3f rs=%.4f ls_mh=%.4f "
+                "flux_mwb=%.4f dt_ns=%.1f kv=%.1f kt=%.2f dir=%d zero=%.4f cal_err=%.2f "
+                "rec_bw=%.0f rec_smo_g=%.1f rec_smo_i=%.2f rec_smo_rpm=%.0f rec_smo_pll=%.0f "
+                "qual=%u warn=0x%02X\r\n",
+                ax + 1U, m->static_only ? "STATIC" : "FULL",
+                (unsigned)m->res_pp, (unsigned)m->pp_auto, (double)m->res_pp_err,
+                (double)m->res_rs_ohm, (double)(m->res_ls_h * 1000.0f),
+                (double)(m->res_flux_wb * 1000.0f), (double)m->res_dt_ns,
+                (double)m->res_kv_rpm_v, (double)(m->res_kt_nm_a * 1000.0f),
+                (int)m->res_dir, (double)m->res_elec_zero, (double)m->res_cal_err_deg,
+                (double)m->rec_cur_bw_hz, (double)m->rec_smo_gain_v,
+                (double)m->rec_smo_i_start_a, (double)m->rec_smo_handoff_rpm,
+                (double)m->rec_smo_pll_bw_hz, (unsigned)m->qual_score, (unsigned)m->warn_flags);
+            (void)bsp_uart_puts(line);
+        } else if (strncmp(p, "APPLY ", 6U) == 0) {
+            const char *q = p + 6;
+            const uint32_t mask = parse_axis_mask(&q);
+            if ((mask != 1U) && (mask != 2U)) {
+                (void)bsp_uart_puts("ERR MOTORID APPLY <1|2> [mask_hex_or_dec]\r\n");
+                return;
+            }
+            const unsigned ax = (mask == 1U) ? 0U : 1U;
+            if (g_board.ax[ax].state != AXIS_READY) {
+                (void)bsp_uart_puts("ERR STOP_BEFORE_APPLY\r\n");
+                return;
+            }
+            q = skip_ws(q);
+            const uint32_t apply_mask = (*q != '\0') ? (uint32_t)strtoul(q, NULL, 0) : FOC_MID_APPLY_ALL;
+            __disable_irq();
+            const bool ok_apply = foc_motor_id_apply(&g_drv[ax].foc, &g_board.ax[ax], apply_mask);
+            __enable_irq();
+            if (!ok_apply) {
+                (void)bsp_uart_puts("ERR NO_MOTORID_RESULT\r\n");
+                return;
+            }
+            (void)snprintf(reply, sizeof(reply), "OK MOTORID APPLIED M%u mask=0x%02lX\r\n",
+                           ax + 1U, (unsigned long)(apply_mask & FOC_MID_APPLY_ALL));
+            (void)bsp_uart_puts(reply);
+        } else {
+            const uint32_t mask = parse_axis_mask(&p);
+            if ((mask != 1U) && (mask != 2U)) {
+                (void)bsp_uart_puts("ERR MOTORID <1|2> [I_test_A] [FULL|STATIC]\r\n");
+                return;
+            }
+            const unsigned ax = (mask == 1U) ? 0U : 1U;
+            if (g_board.ax[ax].state != AXIS_READY) {
+                (void)snprintf(reply, sizeof(reply), "ERR NOT_READY M%u st=%s\r\n",
+                               ax + 1U, foc_state_name(g_board.ax[ax].state));
+                (void)bsp_uart_puts(reply);
+                return;
+            }
+            if (!g_board.fault_pin || !bus_ready_ok(g_board.bus_mv)) {
+                (void)bsp_uart_puts("ERR BUS_OR_FAULT_NOT_READY\r\n");
+                return;
+            }
+            p = skip_ws(p);
+            float i_test = 0.50f;
+            bool static_only = false;
+            if ((*p != '\0') && (strncmp(p, "FULL", 4U) != 0) && (strncmp(p, "STATIC", 6U) != 0)) {
+                char *ep = NULL;
+                i_test = strtof(p, &ep);
+                p = (ep != NULL) ? skip_ws(ep) : "";
+            }
+            if (strncmp(p, "STATIC", 6U) == 0) { static_only = true; }
+            if ((i_test < 0.20f) || (i_test > BSP_HARD_IQ_LIM_A)) {
+                (void)bsp_uart_puts("ERR MOTORID I_test out of range [0.20..hard_iq]\r\n");
+                return;
+            }
+            foc_motor_id_start(&g_drv[ax].foc, i_test, static_only);
+            g_drv[ax].pending = PENDING_MOTORID;
+            const char *sens_tag = sensor_type_name(g_drv[ax].foc.cfg.sensor_type);
+            if (!static_only &&
+                (g_drv[ax].foc.cfg.sensor_type != (uint8_t)SENSOR_SENSORLESS_SMO) &&
+                !g_drv[ax].foc.obs.valid) {
+                sens_tag = "NO_ENC";
+            }
+            (void)snprintf(reply, sizeof(reply),
+                           "OK MOTORID STARTED M%u mode=%s itest=%.2fA sens=%s\r\n",
+                           ax + 1U, static_only ? "STATIC" : "FULL",
+                           (double)g_drv[ax].foc.motor_id.i_test_req,
+                           sens_tag);
+            (void)bsp_uart_puts(reply);
+        }
     } else if (strcmp(s, "HELP") == 0) {
         (void)bsp_uart_puts(
             "CMFOC_Prog1.0 Commands (v1.0, 1500000 baud):\r\n"
@@ -1771,10 +1917,11 @@ static void handle_cli(char *cmd, uint32_t now_ms)
             "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS>\r\n"
             "  SMO <m> <gain_V> <i_start_A> <handoff_rpm> [pll_hz] | ABZ <m> <cpr>\r\n"
             "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
-            "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
+            "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm] | MAXRPM <m> <0|rpm> | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
             "  COGCAL <1|2> | COGCLEAR [m] | COGGAIN <m> <g> | COGDUMP <1|2>\r\n"
             "  FRICCAL <1|2> | FRIC <m> <ON|OFF> | FRICSET <m> <ic_mA> <bv_uA> [vt] | FRICDATA <1|2>\r\n"
             "  DTCAL <1|2> | DT <m> <ON|OFF> | DTSET <m> <ns> [blend_mA]\r\n"
+            "  MOTORID <1|2> [I_test_A] [FULL|STATIC] | MOTORID SHOW <1|2> | MOTORID APPLY <1|2> [mask]\r\n"
             "  STEP <1|2> <CUR|CURQ> <A> [n] | STEP <1|2> SPD <base> <targ> [n] | STEP DUMP\r\n"
             "  CAN <SHOW|MODE|BAUD|ID|UPLOAD|POS|PRESET|TIMEOUT|FEEDBACK|LOOPBACK>\r\n");
     } else {
@@ -1864,12 +2011,24 @@ int main(void)
             uint16_t raw[2] = { 0U, 0U };
             bool     ok[2]  = { false, false };
 
-            const uint8_t s0 = g_drv[0].foc.cfg.sensor_type;
-            const uint8_t s1 = g_drv[1].foc.cfg.sensor_type;
-            const bool need_i2c = (s0 == (uint8_t)SENSOR_AS5600_I2C) || (s1 == (uint8_t)SENSOR_AS5600_I2C) ||
-                                  (s0 == (uint8_t)SENSOR_SENSORLESS_SMO) || (s1 == (uint8_t)SENSOR_SENSORLESS_SMO);
-            if (need_i2c) {
-                enc_as5600_read_both(raw, ok);
+            static uint32_t i2c_probe_div = 0U;
+            ++i2c_probe_div;
+            uint8_t i2c_mask = 0U;
+            for (unsigned i = 0U; i < 2U; ++i) {
+                const uint8_t st = g_drv[i].foc.cfg.sensor_type;
+                if (st == (uint8_t)SENSOR_AS5600_I2C) {
+                    /* Poll present/active bus at 2 kHz; throttle absent idle bus to 20 Hz hot-plug probe */
+                    if (g_as5600_diag[i].present || (g_board.ax[i].bridge_on != 0U) ||
+                        ((i2c_probe_div % 100U) == 0U)) {
+                        i2c_mask |= (uint8_t)(1U << i);
+                    }
+                } else if ((st == (uint8_t)SENSOR_SENSORLESS_SMO) && g_as5600_diag[i].present) {
+                    /* Shadow ground-truth ONLY if a physical AS5600 is actually connected */
+                    i2c_mask |= (uint8_t)(1U << i);
+                }
+            }
+            if (i2c_mask != 0U) {
+                enc_as5600_read_mask(i2c_mask, raw, ok);
             }
             for (unsigned i = 0U; i < 2U; ++i) {
                 const uint8_t st = g_drv[i].foc.cfg.sensor_type;
@@ -1914,10 +2073,21 @@ int main(void)
 
         /* 3. Notify async calibration / identification / step-capture completions */
         for (unsigned i = 0U; i < 2U; ++i) {
+            const uint8_t mid_st = g_drv[i].foc.motor_id.step_notify;
+            if (mid_st != 0U) {
+                g_drv[i].foc.motor_id.step_notify = 0U;
+                char smsg[128];
+                const foc_motor_id_t *m = &g_drv[i].foc.motor_id;
+                (void)snprintf(smsg, sizeof(smsg),
+                    "EVENT ID_STEP M%u step=%u name=%s rs=%.4f ls_mh=%.4f pp=%u\r\n",
+                    i + 1U, (unsigned)mid_st, foc_motor_id_step_name(mid_st),
+                    (double)m->res_rs_ohm, (double)(m->res_ls_h * 1000.0f), (unsigned)m->res_pp);
+                (void)bsp_uart_puts(smsg);
+            }
             const uint8_t evt = g_drv[i].done_evt_flag;
             if (evt == FOC_EVT_NONE) { continue; }
             g_drv[i].done_evt_flag = FOC_EVT_NONE;
-            char msg[192];
+            char msg[320];
             const volatile axis_telem_t *t = &g_board.ax[i];
             const foc_config_t *cfg        = &g_drv[i].foc.cfg;
             if (evt == FOC_EVT_ALIGN_DONE) {
@@ -1954,6 +2124,28 @@ int main(void)
                     i + 1U, foc_stepcap_kind_name(g_stepcap.kind),
                     (unsigned long)g_stepcap.rate_hz,
                     (unsigned)g_stepcap.pre_samples, (unsigned)g_stepcap.total_samples);
+            } else if (evt == FOC_EVT_MID_DONE) {
+                const foc_motor_id_t *m = &g_drv[i].foc.motor_id;
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT ID_DONE M%u mode=%s pp=%u pp_auto=%u pp_err=%.3f rs=%.4f ls_mh=%.4f "
+                    "flux_mwb=%.4f dt_ns=%.1f kv=%.1f kt=%.2f dir=%d zero=%.4f cal_err=%.2f "
+                    "rec_bw=%.0f rec_smo_g=%.1f rec_smo_i=%.2f rec_smo_rpm=%.0f rec_smo_pll=%.0f "
+                    "qual=%u warn=0x%02X\r\n",
+                    i + 1U, m->static_only ? "STATIC" : "FULL",
+                    (unsigned)m->res_pp, (unsigned)m->pp_auto, (double)m->res_pp_err,
+                    (double)m->res_rs_ohm, (double)(m->res_ls_h * 1000.0f),
+                    (double)(m->res_flux_wb * 1000.0f), (double)m->res_dt_ns,
+                    (double)m->res_kv_rpm_v, (double)(m->res_kt_nm_a * 1000.0f),
+                    (int)m->res_dir, (double)m->res_elec_zero, (double)m->res_cal_err_deg,
+                    (double)m->rec_cur_bw_hz, (double)m->rec_smo_gain_v,
+                    (double)m->rec_smo_i_start_a, (double)m->rec_smo_handoff_rpm,
+                    (double)m->rec_smo_pll_bw_hz, (unsigned)m->qual_score, (unsigned)m->warn_flags);
+            } else if (evt == FOC_EVT_MID_FAIL) {
+                const foc_motor_id_t *m = &g_drv[i].foc.motor_id;
+                (void)snprintf(msg, sizeof(msg),
+                    "EVENT ID_FAIL M%u step=%u code=%u msg=%s\r\n",
+                    i + 1U, (unsigned)m->err_step, (unsigned)m->err_code,
+                    foc_motor_id_err_name(m->err_code));
             } else {
                 msg[0] = '\0';
             }

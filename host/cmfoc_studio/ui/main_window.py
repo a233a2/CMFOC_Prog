@@ -258,6 +258,7 @@ class MainWindow(QMainWindow):
                 self._update_hw_badge(self._hw_rev, connected=True)
             elif self._hw_rev:
                 self._update_hw_badge(self._hw_rev, connected=True)
+        self.tab_dash.handle_ascii_line(line)
         self.tab_tune.handle_ascii_line(line)
         self.tab_cal.handle_ascii_line(line)
         self.tab_can.handle_ascii_line(line)

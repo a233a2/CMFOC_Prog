@@ -41,7 +41,10 @@ class AxisControlCard(QFrame):
         self._accent = M1_CYAN if axis_num == 1 else M2_AMBER
         self.setProperty("class", "CardM1" if axis_num == 1 else "CardM2")
         self._syncing = False
+        self._last_stype: int = -1
+        self._max_rpm: int = 0  # 0 = unlimited
         self._build_ui()
+        self._apply_speed_ui_range()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -62,6 +65,13 @@ class AxisControlCard(QFrame):
         self._lbl_cal = QLabel("未校准")
         self._lbl_cal.setProperty("class", "PillWarn")
         hdr.addWidget(self._lbl_cal)
+
+        self._btn_to_smo = QPushButton("⚡ 切无感")
+        self._btn_to_smo.setToolTip("当前未检测到编码器：一键切换为无感 SMO 模式并清错")
+        self._btn_to_smo.setProperty("class", "PresetBtn")
+        self._btn_to_smo.setVisible(False)
+        self._btn_to_smo.clicked.connect(self._switch_to_sensorless)
+        hdr.addWidget(self._btn_to_smo)
         root.addLayout(hdr)
 
         # Body: Dial Gauge + Live Metrics Grid
@@ -91,9 +101,9 @@ class AxisControlCard(QFrame):
         ctl.addWidget(self._cmb_mode)
 
         self._spn_target = QDoubleSpinBox()
-        self._spn_target.setDecimals(2)
-        self._spn_target.setRange(-1000.0, 1000.0)
-        self._spn_target.setSingleStep(10.0)
+        self._spn_target.setDecimals(1)
+        self._spn_target.setRange(-50000.0, 50000.0)
+        self._spn_target.setSingleStep(50.0)
         self._spn_target.setSuffix(" RPM")
         ctl.addWidget(self._spn_target, 1)
 
@@ -157,16 +167,50 @@ class AxisControlCard(QFrame):
         grid.addLayout(box, row, col, 1, span)
         return v
 
-    def _on_mode_changed(self, mode: str) -> None:
+    def set_max_rpm(self, max_rpm: int) -> None:
+        max_rpm = max(0, int(max_rpm))
+        if max_rpm == self._max_rpm:
+            return
+        self._max_rpm = max_rpm
+        if self._cmb_mode.currentText() == "SPEED":
+            self._apply_speed_ui_range()
+
+    def _apply_speed_ui_range(self) -> None:
         self._syncing = True
+        if self._max_rpm > 0:
+            spn_lim = float(self._max_rpm)
+            sld_lim = min(self._max_rpm, 10000)
+            q_hi = max(60, int(round(sld_lim * 0.8 / 10.0) * 10))
+            q_lo = max(30, int(round(sld_lim * 0.4 / 10.0) * 10))
+            self._quick_vals = [float(-q_hi), float(-q_lo), 0.0, float(q_lo), float(q_hi)]
+        else:
+            spn_lim = 50000.0
+            if self._last_stype == 3:
+                sld_lim = 6000
+                self._quick_vals = [-3000.0, -1200.0, 0.0, 1200.0, 3000.0]
+            else:
+                sld_lim = 2000
+                self._quick_vals = [-600.0, -120.0, 0.0, 120.0, 600.0]
+        self._spn_target.setRange(-spn_lim, spn_lim)
+        self._spn_target.setDecimals(1)
+        self._spn_target.setSingleStep(50.0 if spn_lim >= 2000.0 else 10.0)
+        self._spn_target.setSuffix(" RPM")
+        self._slider.setRange(-sld_lim, sld_lim)
+        for b, v in zip(self._quick_btns, self._quick_vals):
+            b.setText("0" if v == 0 else f"{v:+.0f}")
+        self._syncing = False
+
+    def _on_mode_changed(self, mode: str) -> None:
         if mode == "SPEED":
-            self._spn_target.setRange(-1000.0, 1000.0)
-            self._spn_target.setDecimals(1)
-            self._spn_target.setSingleStep(10.0)
-            self._spn_target.setSuffix(" RPM")
-            self._slider.setRange(-300, 300)
-            self._quick_vals = [-120.0, -60.0, 0.0, 60.0, 120.0]
-        elif mode == "POS":
+            self._apply_speed_ui_range()
+            self._syncing = True
+            self._spn_target.setValue(0.0)
+            self._slider.setValue(0)
+            self._syncing = False
+            self._send(f"MODE {self._ax} {mode}")
+            return
+        self._syncing = True
+        if mode == "POS":
             self._spn_target.setRange(-36000.0, 36000.0)
             self._spn_target.setDecimals(1)
             self._spn_target.setSingleStep(30.0)
@@ -233,8 +277,17 @@ class AxisControlCard(QFrame):
         elif mode == "MIT":
             self._send(f"MIT {self._ax} {val:.3f} 0.0 0.04 0.0006 0.0")
 
+    def _switch_to_sensorless(self) -> None:
+        self._send(f"STOP {self._ax}")
+        self._send(f"CLEAR {self._ax}")
+        self._send(f"SENSOR {self._ax} SENSORLESS")
+        self._send("PARAMS ALL")
+
     def _on_start(self) -> None:
         mode = self._cmb_mode.currentText()
+        if self._last_stype == 3 and mode in ("POS", "MIT", "OFF"):
+            self._cmb_mode.setCurrentText("SPEED")
+            mode = "SPEED"
         self._send(f"MODE {self._ax} {mode}")
         self._send_target()
         self._send(f"START {self._ax}")
@@ -257,14 +310,29 @@ class AxisControlCard(QFrame):
             self._lbl_state.style().polish(self._lbl_state)
 
         stype = a.sensor_type
+        if stype != self._last_stype:
+            self._last_stype = stype
+            if self._cmb_mode.currentText() == "SPEED":
+                self._apply_speed_ui_range()
         sname = SENSOR_NAMES.get(stype, "?")
         if stype == 3:
             cal_txt = "无感 SMO"
             cal_cls = "PillOk"
+            self._btn_to_smo.setVisible(False)
         else:
-            st_tag = "已校准" if a.enc_cal else ("无编码器" if not a.enc_ok else "待校准")
+            if not a.enc_ok:
+                st_tag = "无编码器"
+                cal_cls = "PillWarn"
+                self._btn_to_smo.setVisible(not a.bridge_on)
+            elif a.enc_cal:
+                st_tag = "已校准"
+                cal_cls = "PillOk"
+                self._btn_to_smo.setVisible(False)
+            else:
+                st_tag = "待校准"
+                cal_cls = "PillWarn"
+                self._btn_to_smo.setVisible(False)
             cal_txt = f"{sname} · {st_tag}"
-            cal_cls = "PillOk" if a.enc_cal else ("PillFault" if not a.enc_ok else "PillWarn")
         self._lbl_cal.setText(cal_txt)
         if self._lbl_cal.property("class") != cal_cls:
             self._lbl_cal.setProperty("class", cal_cls)
@@ -369,6 +437,23 @@ class DashboardTab(QWidget):
             return
         self.card_m1.refresh_text_10hz(self._latest_pkt)
         self.card_m2.refresh_text_10hz(self._latest_pkt)
+
+    def handle_ascii_line(self, line: str) -> None:
+        if not line.startswith("PARAMS "):
+            return
+        parts = line.split()
+        if len(parts) < 3:
+            return
+        card = self.card_m1 if parts[1] == "M1" else (self.card_m2 if parts[1] == "M2" else None)
+        if card is None:
+            return
+        for tok in parts[2:]:
+            if tok.startswith("maxrpm="):
+                try:
+                    card.set_max_rpm(int(tok.split("=", 1)[1]))
+                except ValueError:
+                    pass
+                break
 
     def on_telemetry_batch(self, batch: List[BoardTelemetry]) -> None:
         if not batch:

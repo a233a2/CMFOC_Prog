@@ -29,8 +29,10 @@
 #define FOC_DEF_OPEN_VQ_V       1.50f
 #define FOC_DEF_OPEN_RPM        30.0f
 
-#define FOC_MAX_CMD_RPM         1500.0f
-#define FOC_OVERSPEED_RPM       2500.0f
+#define FOC_DEF_MAX_RPM         0U          /* 0 = UNLIMITED (no software RPM cap / overspeed trip) */
+#define FOC_ABS_MAX_RPM         60000.0f    /* Absolute protocol sanity ceiling [RPM] */
+#define FOC_MAX_CMD_RPM         3000.0f     /* Legacy fallback constant */
+#define FOC_OVERSPEED_RPM       4500.0f
 #define FOC_ENC_GLITCH_RAD      0.35f
 #define FOC_ENC_TIMEOUT_MS      25U
 
@@ -66,7 +68,8 @@ typedef enum {
     AXIS_COG_CAL       = 6U,
     AXIS_FRIC_CAL      = 7U,
     AXIS_DT_CAL        = 8U,
-    AXIS_STEP_CAP      = 9U
+    AXIS_STEP_CAP      = 9U,
+    AXIS_MOTOR_ID      = 10U
 } axis_state_t;
 
 typedef enum {
@@ -142,7 +145,7 @@ typedef struct {
     float    cog_gain;          /* [0.0 .. 1.5], 0 = bypass without erasing LUT */
     uint8_t  fric_en;           /* Friction feedforward enable (0/1) */
     uint8_t  dt_en;             /* Deadtime voltage compensation enable (0/1) */
-    uint8_t  reserved_comp[2];
+    uint16_t max_rpm;           /* Max speed limit [RPM]; 0 = UNLIMITED (100% CMF3 binary compatible!) */
     float    fric_ic_a;         /* Coulomb friction current [A] */
     float    fric_bv_a_per_rpm; /* Viscous friction slope [A/RPM] */
     float    fric_vtrans_rpm;   /* Smooth zero-crossing half-width [RPM] */
