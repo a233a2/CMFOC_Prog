@@ -6,15 +6,29 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "sdkconfig.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#if CONFIG_IDF_TARGET_ESP32C3
+/* CMFOC 3.1 | Wi-Fi UART R02 (ESP32-C3-MINI-1-H4X -> J2 -> CMFOC J9) */
+#define CMFOC_BOARD_NAME         "ESP32-C3-MINI-1 (Wi-Fi UART R02)"
+#define CMFOC_ESP_FW_VER         "CMFOC3-ESP32C3-1.0"
+#define CMFOC_UART_LABEL         "UART1"
+#define CMFOC_UART_PORT          UART_NUM_1
+#define CMFOC_UART_TX_GPIO       4
+#define CMFOC_UART_RX_GPIO       5
+#else
 /* Prototype hardware pinout (ESP32-WROOM-32 -> CMFOC 3.0 USART2) */
+#define CMFOC_BOARD_NAME         "ESP32-WROOM-32"
+#define CMFOC_ESP_FW_VER         "CMFOC3-ESP32-1.0"
+#define CMFOC_UART_LABEL         "UART2"
 #define CMFOC_UART_PORT          UART_NUM_2
 #define CMFOC_UART_RX_GPIO       16
 #define CMFOC_UART_TX_GPIO       17
+#endif
 #define CMFOC_UART_BAUD          1500000
 #define CMFOC_TELEM_RATE_HZ      20
 
@@ -89,7 +103,7 @@ void      cmfoc_get_telem_state(cmfoc_telem_state_t *out);
 
 /* Build compact JSON payloads for WebSocket / REST */
 size_t    cmfoc_build_telem_json(char *buf, size_t cap, int ws_clients, int sta_clients);
-size_t    cmfoc_build_hello_json(char *buf, size_t cap, const char *ssid, const char *ip_str, int sta_clients);
+size_t    cmfoc_build_hello_json(char *buf, size_t cap, const char *ssid, const char *ip_str, int sta_clients, int tx_qdbm);
 size_t    cmfoc_build_line_json(char *buf, size_t cap, const char *line);
 
 #ifdef __cplusplus

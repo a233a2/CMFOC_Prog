@@ -18,6 +18,7 @@ static const char *TAG = "wifi_ap_dns";
 
 static char s_ssid[32] = "CMFOC3-WIFI";
 static volatile int s_sta_count = 0;
+static volatile int s_tx_power_qdbm = CMFOC_DEFAULT_TX_POWER_QDBM;
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
@@ -194,18 +195,46 @@ esp_err_t wifi_ap_dns_start(void)
     if (err != ESP_OK) {
         return err;
     }
+    /* Force narrow 20 MHz channel (lower RF power & better indoor stability) */
+    (void)esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW20);
+
     err = esp_wifi_start();
     if (err != ESP_OK) {
         return err;
     }
+    /* Cap runtime Wi-Fi TX power right after start to protect shared 3.3V LDO */
+    (void)wifi_ap_set_tx_power_qdbm(CMFOC_DEFAULT_TX_POWER_QDBM);
     /* Keep Wi-Fi awake for crisp low-latency mobile WebSocket telemetry */
     esp_wifi_set_ps(WIFI_PS_NONE);
 
-    xTaskCreatePinnedToCore(captive_dns_task, "captive_dns", 3072, NULL, 4, NULL, 0);
+    xTaskCreate(captive_dns_task, "captive_dns", 3072, NULL, 4, NULL);
 
-    ESP_LOGI(TAG, "SoftAP UP: SSID=\"%s\" PASS=\"%s\" IP=%s CH=%d",
-             s_ssid, CMFOC_AP_PASSWORD, CMFOC_AP_IP_STR, CMFOC_AP_CHANNEL);
+    ESP_LOGI(TAG, "SoftAP UP: SSID=\"%s\" PASS=\"%s\" IP=%s CH=%d BW=HT20 TX=%.2f dBm (q=%d)",
+             s_ssid, CMFOC_AP_PASSWORD, CMFOC_AP_IP_STR, CMFOC_AP_CHANNEL,
+             s_tx_power_qdbm * 0.25f, (int)s_tx_power_qdbm);
     return ESP_OK;
+}
+
+esp_err_t wifi_ap_set_tx_power_qdbm(int8_t qdbm)
+{
+    if (qdbm < 8) {
+        qdbm = 8;
+    } else if (qdbm > 80) {
+        qdbm = 80;
+    }
+    esp_err_t err = esp_wifi_set_max_tx_power(qdbm);
+    int8_t actual = qdbm;
+    if (esp_wifi_get_max_tx_power(&actual) == ESP_OK) {
+        s_tx_power_qdbm = (int)actual;
+    }
+    ESP_LOGI(TAG, "Wi-Fi max TX power: req=%d (%.2f dBm) -> actual=%d (%.2f dBm) [err=%d]",
+             (int)qdbm, qdbm * 0.25f, (int)actual, actual * 0.25f, (int)err);
+    return err;
+}
+
+int wifi_ap_get_tx_power_qdbm(void)
+{
+    return (int)s_tx_power_qdbm;
 }
 
 const char *wifi_ap_get_ssid(void)

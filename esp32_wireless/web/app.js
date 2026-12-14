@@ -168,7 +168,14 @@
   function onHello(h) {
     $('sysSsid').textContent = h.ssid || '--';
     $('sysIp').textContent = h.ip || '192.168.4.1';
-    $('sysUart').textContent = h.uart || 'UART2 RX16/TX17 1.5M';
+    $('sysUart').textContent = h.uart || '--';
+    if ($('sysRf')) {
+      const dbm = Number.isFinite(h.tx_dbm) ? h.tx_dbm.toFixed(1) + ' dBm' : '--';
+      $('sysRf').textContent = (h.esp_fw ? h.esp_fw + ' · ' : '') + dbm;
+    }
+    if (h.uart) {
+      $('bannerOffline').textContent = '未检测到 CMFOC 3 串口响应（' + h.uart + '）。请检查 CMFOC 供电、共地及 TX/RX 接线。';
+    }
     $('sysVer').textContent = h.version || '等待读取';
     $('sysBoard').textContent = h.board || '等待读取';
     updateFailsafeBtn(h.fs !== 0);

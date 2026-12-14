@@ -34,3 +34,4 @@ esp32_wireless/build/
 esp32_wireless/sdkconfig
 esp32_wireless/sdkconfig.*
 !esp32_wireless/sdkconfig.defaults
+!esp32_wireless/sdkconfig.defaults.*

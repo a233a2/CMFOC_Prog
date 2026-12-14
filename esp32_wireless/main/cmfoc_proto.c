@@ -364,7 +364,7 @@ static void link_monitor_task(void *arg)
         if (s_ctx.link_ok && (t_ms - s_ctx.last_rx_ms) > CMFOC_LINK_TIMEOUT_MS) {
             s_ctx.link_ok = false;
             s_ctx.handshake_done = false;
-            ESP_LOGW(TAG, "CMFOC UART2 link timeout (> %d ms), probing...", CMFOC_LINK_TIMEOUT_MS);
+            ESP_LOGW(TAG, "CMFOC %s link timeout (> %d ms), probing...", CMFOC_UART_LABEL, CMFOC_LINK_TIMEOUT_MS);
         }
 
         if (!s_ctx.link_ok) {
@@ -394,7 +394,7 @@ static void link_monitor_task(void *arg)
             cmfoc_send_cmd("PING");
         }
         if (need_handshake) {
-            ESP_LOGI(TAG, "CMFOC UART2 link detected! Running parameter & telemetry sync...");
+            ESP_LOGI(TAG, "CMFOC %s link detected! Running parameter & telemetry sync...", CMFOC_UART_LABEL);
             run_initial_handshake();
         }
         if (need_failsafe_stop) {
@@ -405,7 +405,7 @@ static void link_monitor_task(void *arg)
     }
 }
 
-static void probe_uart2_pins(void)
+static void probe_uart_pins(void)
 {
     const int pins[2] = { CMFOC_UART_RX_GPIO, CMFOC_UART_TX_GPIO };
     int pd[2] = {0, 0};
@@ -441,7 +441,7 @@ esp_err_t cmfoc_proto_init(cmfoc_ascii_cb_t ascii_cb)
         return ESP_ERR_NO_MEM;
     }
 
-    probe_uart2_pins();
+    probe_uart_pins();
 
     const uart_config_t cfg = {
         .baud_rate = CMFOC_UART_BAUD,
@@ -474,11 +474,11 @@ esp_err_t cmfoc_proto_init(cmfoc_ascii_cb_t ascii_cb)
     s_ctx.pins_swapped = false;
     uart_flush_input(CMFOC_UART_PORT);
 
-    xTaskCreatePinnedToCore(uart_rx_task, "cmfoc_uart_rx", 4096, NULL, 12, NULL, 1);
-    xTaskCreatePinnedToCore(link_monitor_task, "cmfoc_link", 4096, NULL, 6, NULL, 1);
+    xTaskCreate(uart_rx_task, "cmfoc_uart_rx", 4096, NULL, 12, NULL);
+    xTaskCreate(link_monitor_task, "cmfoc_link", 4096, NULL, 6, NULL);
 
-    ESP_LOGI(TAG, "UART2 ready: RX=GPIO%d TX=GPIO%d @ %lu bps (req=%d)",
-             CMFOC_UART_RX_GPIO, CMFOC_UART_TX_GPIO, (unsigned long)actual_baud, CMFOC_UART_BAUD);
+    ESP_LOGI(TAG, "%s ready: RX=GPIO%d TX=GPIO%d @ %lu bps (req=%d)",
+             CMFOC_UART_LABEL, CMFOC_UART_RX_GPIO, CMFOC_UART_TX_GPIO, (unsigned long)actual_baud, CMFOC_UART_BAUD);
     return ESP_OK;
 }
 
@@ -498,8 +498,8 @@ esp_err_t cmfoc_proto_set_pin_swap(bool swap)
         s_ctx.link_ok = false;
         s_ctx.handshake_done = false;
         xSemaphoreGive(s_ctx.lock);
-        ESP_LOGW(TAG, "UART2 pins %s: RX=GPIO%d TX=GPIO%d",
-                 swap ? "SWAPPED" : "NORMAL", rx_pin, tx_pin);
+        ESP_LOGW(TAG, "%s pins %s: RX=GPIO%d TX=GPIO%d",
+                 CMFOC_UART_LABEL, swap ? "SWAPPED" : "NORMAL", rx_pin, tx_pin);
     }
     return err;
 }
@@ -688,21 +688,24 @@ size_t cmfoc_build_telem_json(char *buf, size_t cap, int ws_clients, int sta_cli
     return ((size_t)n < cap) ? (size_t)n : (cap - 1U);
 }
 
-size_t cmfoc_build_hello_json(char *buf, size_t cap, const char *ssid, const char *ip_str, int sta_clients)
+size_t cmfoc_build_hello_json(char *buf, size_t cap, const char *ssid, const char *ip_str, int sta_clients, int tx_qdbm)
 {
     xSemaphoreTake(s_ctx.lock, portMAX_DELAY);
 
     size_t pos = 0U;
     int w = snprintf(buf, cap,
-                     "{\"type\":\"hello\",\"esp_fw\":\"CMFOC3-ESP32-1.0\",\"idf\":\"%s\","
-                     "\"ssid\":\"%s\",\"ip\":\"%s\",\"uart\":\"UART2 RX%d/TX%d %lu bps\","
-                     "\"link\":%d,\"sta\":%d,\"fs\":%d",
+                     "{\"type\":\"hello\",\"esp_fw\":\"%s\",\"idf\":\"%s\","
+                     "\"ssid\":\"%s\",\"ip\":\"%s\",\"uart\":\"%s RX%d/TX%d %lu bps\","
+                     "\"tx_dbm\":%.2f,\"link\":%d,\"sta\":%d,\"fs\":%d",
+                     CMFOC_ESP_FW_VER,
                      esp_get_idf_version(),
                      ssid ? ssid : "",
                      ip_str ? ip_str : "192.168.4.1",
+                     CMFOC_UART_LABEL,
                      s_ctx.pins_swapped ? CMFOC_UART_TX_GPIO : CMFOC_UART_RX_GPIO,
                      s_ctx.pins_swapped ? CMFOC_UART_RX_GPIO : CMFOC_UART_TX_GPIO,
                      (unsigned long)s_ctx.actual_baud,
+                     tx_qdbm * 0.25f,
                      s_ctx.link_ok ? 1 : 0,
                      sta_clients,
                      s_ctx.failsafe_enabled ? 1 : 0);

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cmfoc_proto.h"
@@ -73,10 +74,17 @@ static void print_health_line(void)
 
 static void scan_safe_gpios(void)
 {
+#if CONFIG_IDF_TARGET_ESP32C3
+    /* Safe user GPIOs on ESP32-C3 (excludes SPI Flash GPIO11..17 and UART0 GPIO20..21) */
+    static const int pins[] = {
+        0, 1, 2, 3, 6, 7, 8, 9, 10, 18, 19
+    };
+#else
     static const int pins[] = {
         4, 5, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33, 34, 35
     };
-    ESP_LOGI(TAG, "=== ESP32 GPIO LEVEL SCAN (pd=1 => externally driven HIGH, e.g. peer TX) ===");
+#endif
+    ESP_LOGI(TAG, "=== %s GPIO LEVEL SCAN (pd=1 => externally driven HIGH, e.g. peer TX) ===", CMFOC_BOARD_NAME);
     for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
         int p = pins[i];
         if (p == CMFOC_UART_RX_GPIO || p == CMFOC_UART_TX_GPIO) {
@@ -84,13 +92,18 @@ static void scan_safe_gpios(void)
         }
         gpio_reset_pin(p);
         gpio_set_direction(p, GPIO_MODE_INPUT);
-        if (p < 34) {
+#if !CONFIG_IDF_TARGET_ESP32C3
+        const bool has_pull = (p < 34);
+#else
+        const bool has_pull = true;
+#endif
+        if (has_pull) {
             gpio_set_pull_mode(p, GPIO_PULLDOWN_ONLY);
         }
         vTaskDelay(pdMS_TO_TICKS(2));
         int pd = gpio_get_level(p);
         int pu = pd;
-        if (p < 34) {
+        if (has_pull) {
             gpio_set_pull_mode(p, GPIO_PULLUP_ONLY);
             vTaskDelay(pdMS_TO_TICKS(2));
             pu = gpio_get_level(p);
@@ -126,8 +139,10 @@ static void uart0_dev_console_task(void *arg)
             len = 0U;
 
             if (strcmp(line, "INFO") == 0 || strcmp(line, "info") == 0) {
-                ESP_LOGI(TAG, "AP SSID=\"%s\" PASS=\"%s\" URL=http://%s/",
-                         wifi_ap_get_ssid(), CMFOC_AP_PASSWORD, wifi_ap_get_ip());
+                int q = wifi_ap_get_tx_power_qdbm();
+                ESP_LOGI(TAG, "Board=%s CPU=%dMHz | AP SSID=\"%s\" PASS=\"%s\" URL=http://%s/ TX=%.2fdBm(q=%d)",
+                         CMFOC_BOARD_NAME, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+                         wifi_ap_get_ssid(), CMFOC_AP_PASSWORD, wifi_ap_get_ip(), q * 0.25f, q);
                 print_health_line();
             } else if (strcmp(line, "STOP") == 0 || strcmp(line, "stop") == 0) {
                 cmfoc_emergency_stop("uart0_console");
@@ -140,10 +155,18 @@ static void uart0_dev_console_task(void *arg)
                 cmfoc_send_cmd("PING");
             } else if (strcmp(line, "SCAN") == 0 || strcmp(line, "scan") == 0) {
                 scan_safe_gpios();
+            } else if (strncmp(line, "TXPWR ", 6) == 0 || strncmp(line, "txpwr ", 6) == 0) {
+                int val = atoi(line + 6);
+                if (val < 8) {
+                    val = 8;
+                } else if (val > 80) {
+                    val = 80;
+                }
+                wifi_ap_set_tx_power_qdbm((int8_t)val);
             } else if (strncmp(line, "CM ", 3) == 0 || strncmp(line, "cm ", 3) == 0) {
                 cmfoc_send_cmd(line + 3);
             } else {
-                ESP_LOGI(TAG, "Dev console commands: INFO | SYNC | SWAP | SCAN | STOP | CM <cmfoc_cli_cmd>");
+                ESP_LOGI(TAG, "Dev console commands: INFO | SYNC | SWAP | SCAN | TXPWR <8..80> | STOP | CM <cmfoc_cli_cmd>");
             }
         } else if (ch >= 0x20U && ch <= 0x7EU && len + 1U < sizeof(line)) {
             line[len++] = (char)ch;
@@ -163,22 +186,23 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     ESP_LOGI(TAG, "============================================================");
-    ESP_LOGI(TAG, "  CMFOC 3 Wireless Debug Bridge (ESP32-WROOM-32)");
-    ESP_LOGI(TAG, "  ESP-IDF: %s | UART2: RX=GPIO%d TX=GPIO%d @ %d bps",
-             esp_get_idf_version(), CMFOC_UART_RX_GPIO, CMFOC_UART_TX_GPIO, CMFOC_UART_BAUD);
+    ESP_LOGI(TAG, "  CMFOC 3 Wireless Debug Bridge (%s)", CMFOC_BOARD_NAME);
+    ESP_LOGI(TAG, "  ESP-IDF: %s | CPU: %d MHz | %s: RX=GPIO%d TX=GPIO%d @ %d bps",
+             esp_get_idf_version(), CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+             CMFOC_UART_LABEL, CMFOC_UART_RX_GPIO, CMFOC_UART_TX_GPIO, CMFOC_UART_BAUD);
     ESP_LOGI(TAG, "============================================================");
 
     ESP_ERROR_CHECK(cmfoc_proto_init(on_cmfoc_ascii));
     ESP_ERROR_CHECK(wifi_ap_dns_start());
     ESP_ERROR_CHECK(web_server_start());
 
-    ESP_LOGI(TAG, "READY! Connect phone Wi-Fi to SSID=\"%s\" (pass=\"%s\")",
-             wifi_ap_get_ssid(), CMFOC_AP_PASSWORD);
+    ESP_LOGI(TAG, "READY! Connect phone Wi-Fi to SSID=\"%s\" (pass=\"%s\", RF=%.2f dBm)",
+             wifi_ap_get_ssid(), CMFOC_AP_PASSWORD, wifi_ap_get_tx_power_qdbm() * 0.25f);
     ESP_LOGI(TAG, "Open browser -> http://%s/ (offline, zero internet required)",
              wifi_ap_get_ip());
-    ESP_LOGI(TAG, "PC UART0 dev commands: INFO | SYNC | SWAP | STOP | CM <cmd>");
+    ESP_LOGI(TAG, "PC UART0 dev commands: INFO | SYNC | SWAP | SCAN | TXPWR <8..80> | STOP | CM <cmd>");
 
-    xTaskCreatePinnedToCore(uart0_dev_console_task, "uart0_dev", 4096, NULL, 3, NULL, 0);
+    xTaskCreate(uart0_dev_console_task, "uart0_dev", 4096, NULL, 3, NULL);
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000));

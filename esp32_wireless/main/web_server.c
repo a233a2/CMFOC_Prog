@@ -63,7 +63,8 @@ static void ws_send_hello_work(void *arg)
         return;
     }
     size_t hlen = cmfoc_build_hello_json(hello, 2400, wifi_ap_get_ssid(),
-                                         wifi_ap_get_ip(), wifi_ap_get_sta_count());
+                                         wifi_ap_get_ip(), wifi_ap_get_sta_count(),
+                                         wifi_ap_get_tx_power_qdbm());
     if (hlen > 0U) {
         httpd_ws_frame_t frame;
         memset(&frame, 0, sizeof(frame));
@@ -265,7 +266,8 @@ static esp_err_t api_status_handler(httpd_req_t *req)
     }
     (void)cmfoc_build_telem_json(telem, 768, (int)s_ws_count, wifi_ap_get_sta_count());
     (void)cmfoc_build_hello_json(hello, 2048, wifi_ap_get_ssid(),
-                                 wifi_ap_get_ip(), wifi_ap_get_sta_count());
+                                 wifi_ap_get_ip(), wifi_ap_get_sta_count(),
+                                 wifi_ap_get_tx_power_qdbm());
     int n = snprintf(buf, 3072, "{\"hello\":%s,\"telem\":%s}", hello, telem);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -496,7 +498,7 @@ esp_err_t web_server_start(void)
     }
     httpd_register_err_handler(s_server, HTTPD_404_NOT_FOUND, http_404_error_handler);
 
-    xTaskCreatePinnedToCore(telem_push_task, "ws_telem_push", 5120, NULL, 7, NULL, 0);
+    xTaskCreate(telem_push_task, "ws_telem_push", 5120, NULL, 7, NULL);
 
     ESP_LOGI(TAG, "HTTP+WS server UP on http://%s/ (index=%uB css=%uB js=%uB)",
              wifi_ap_get_ip(),

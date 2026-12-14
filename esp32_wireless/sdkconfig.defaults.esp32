@@ -1,0 +1,4 @@
+# Target overrides for ESP32-WROOM-32 prototype dev board (USB powered)
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_PHY_MAX_WIFI_TX_POWER=20

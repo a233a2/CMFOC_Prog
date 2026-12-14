@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#0B0F17">
 <title>CM-FOC 3 无线调试上位机</title>
-<link rel="stylesheet" href="/app.css?v=21">
+<link rel="stylesheet" href="/app.css?v=22">
 </head>
 <body>
 
@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-dot" id="dotLink"></span>
       <span class="brand-title">CM-FOC 3</span>
-      <span class="brand-sub" id="lblBoardTag">v2.1</span>
+      <span class="brand-sub" id="lblBoardTag">v2.2</span>
     </div>
     <div class="hud-pills">
       <span class="pill" id="pillWs">WS 连接中</span>
@@ -30,7 +30,7 @@
 </header>
 
 <div class="banner-warn hidden" id="bannerOffline">
-  未检测到 CMFOC 3 UART2 响应（ESP32 RX=GPIO16 / TX=GPIO17 @ 1.5Mbps）。请检查 CMFOC 供电、共地及 TX/RX 交叉接线。
+  未检测到 CMFOC 3 串口响应（1.5Mbps）。请检查 CMFOC 供电、共地及 TX/RX 接线。
 </div>
 
 <main class="main">
@@ -367,7 +367,8 @@
       <div class="kv-list mono">
         <div><span>Wi-Fi 热点</span><b id="sysSsid">--</b></div>
         <div><span>本地地址</span><b id="sysIp">192.168.4.1</b></div>
-        <div><span>串口通道</span><b id="sysUart">UART2 RX16/TX17 1.5M</b></div>
+        <div><span>串口通道</span><b id="sysUart">--</b></div>
+        <div><span>无线功率</span><b id="sysRf">--</b></div>
         <div><span>CMFOC 版本</span><b id="sysVer">--</b></div>
         <div><span>板卡信息</span><b id="sysBoard">--</b></div>
       </div>
@@ -413,6 +414,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/app.js?v=21"></script>
+<script src="/app.js?v=22"></script>
 </body>
 </html>
