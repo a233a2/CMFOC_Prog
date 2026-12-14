@@ -17,7 +17,7 @@ static const char *TAG = "cmfoc_proto";
 
 #define CMFOC_RX_BUF_SIZE      4096
 #define CMFOC_TX_BUF_SIZE      1024
-#define CMFOC_ASCII_LINE_MAX   320
+#define CMFOC_ASCII_LINE_MAX   384
 #define CMFOC_LOG_RING_SIZE    16
 #define CMFOC_LINK_TIMEOUT_MS  2500
 #define CMFOC_FAILSAFE_MS      2000
@@ -122,8 +122,8 @@ static bool is_axis_active_locked(void)
     }
     for (int i = 0; i < 2; ++i) {
         uint8_t st = s_ctx.telem.ax[i].state;
-        /* 2=BOOT, 3=ENC_CAL, 4=RUN, 6=COG_CAL, 7=FRIC_CAL, 8=DT_CAL, 9=STEP_CAP */
-        if (st == 2U || st == 3U || st == 4U || (st >= 6U && st <= 9U)) {
+        /* 2=BOOT, 3=ENC_CAL, 4=RUN, 6=COG_CAL, 7=FRIC_CAL, 8=DT_CAL, 9=STEP_CAP, 10=MOTOR_ID */
+        if (st == 2U || st == 3U || st == 4U || (st >= 6U && st <= 10U)) {
             return true;
         }
     }
@@ -474,7 +474,7 @@ esp_err_t cmfoc_proto_init(cmfoc_ascii_cb_t ascii_cb)
     s_ctx.pins_swapped = false;
     uart_flush_input(CMFOC_UART_PORT);
 
-    xTaskCreate(uart_rx_task, "cmfoc_uart_rx", 4096, NULL, 12, NULL);
+    xTaskCreate(uart_rx_task, "cmfoc_uart_rx", 5120, NULL, 12, NULL);
     xTaskCreate(link_monitor_task, "cmfoc_link", 4096, NULL, 6, NULL);
 
     ESP_LOGI(TAG, "%s ready: RX=GPIO%d TX=GPIO%d @ %lu bps (req=%d)",

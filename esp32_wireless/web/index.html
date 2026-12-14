@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#0B0F17">
 <title>CM-FOC 3 无线调试上位机</title>
-<link rel="stylesheet" href="/app.css?v=22">
+<link rel="stylesheet" href="/app.css?v=23">
 </head>
 <body>
 
@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="brand-dot" id="dotLink"></span>
       <span class="brand-title">CM-FOC 3</span>
-      <span class="brand-sub" id="lblBoardTag">v2.2</span>
+      <span class="brand-sub" id="lblBoardTag">v2.3</span>
     </div>
     <div class="hud-pills">
       <span class="pill" id="pillWs">WS 连接中</span>
@@ -222,6 +222,7 @@
       <div class="btn-row">
         <button class="btn btn-primary" id="btnApplySensor">切换反馈源</button>
         <button class="btn" id="btnApplyMotor">应用电机模型</button>
+        <button class="btn btn-ok" id="btnOpenMidFromTune">🔍 自动辨识电机</button>
       </div>
     </article>
 
@@ -299,6 +300,118 @@
 
   <!-- TAB 3: CALIBRATION & COMPENSATION -->
   <section class="tab-page" id="page-cal">
+    <article class="card card-mid" id="cardMotorId">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">🔍 电机参数全自动辨识 (MOTORID)</h2>
+          <p class="card-sub">自动测 Rs / Ls / 死区 / PP零点 / 磁链 Flux / KV 并生成 IMC &amp; SMO 推荐整定</p>
+        </div>
+        <span class="pill" id="midStagePill">1/3 准备</span>
+      </div>
+
+      <div class="mid-bar">
+        <div class="seg-group" id="segMidAxis">
+          <button class="seg active" data-val="1">M1</button>
+          <button class="seg" data-val="2">M2</button>
+        </div>
+        <div class="mid-meta">
+          <span class="badge badge-sns" id="midSensorPill">--</span>
+          <span class="badge" id="midAxState">WAIT</span>
+        </div>
+      </div>
+
+      <!-- Stage 1: Setup -->
+      <div id="midPageSetup">
+        <div class="mid-modes">
+          <button type="button" class="mid-mode-btn active" id="btnMidFull">
+            <b>⚡ 全自动辨识 (推荐)</b>
+            <span>Rs + Ls + PP/零点 + Flux + 环路整定</span>
+          </button>
+          <button type="button" class="mid-mode-btn" id="btnMidStatic">
+            <b>🔒 仅静止辨识 (带载)</b>
+            <span>锁转子测 Rs + Ls + 电流环（不旋转）</span>
+          </button>
+        </div>
+        <div class="mid-note" id="midModeNote">等待读取电机反馈源与当前参数...</div>
+
+        <div class="chip-row">
+          <button type="button" class="chip" id="midPre04">0.40A · 2208/限流</button>
+          <button type="button" class="chip" id="midPre08">0.80A · X2212/航模</button>
+          <button type="button" class="chip" id="midPre12">1.20A · 低阻电机</button>
+        </div>
+        <div class="mid-itest-row">
+          <span>测试相电流 I_test</span>
+          <div class="num-wrap">
+            <input type="number" class="inp-num" id="midItest" min="0.20" max="1.80" step="0.05" value="0.40">
+            <span class="unit">A</span>
+          </div>
+        </div>
+        <div class="card-sub mono" id="midLimHint">当前轴安全上限 ≤ 1.12 A（全程闭环限流，防低阻电机过流）</div>
+
+        <label class="mid-safe-box">
+          <input type="checkbox" id="chkMidSafe">
+          <span>我已确认目标电机处于空载状态（全自动模式转子将正反转与中速旋转），且电源已做好限流保护</span>
+        </label>
+
+        <div class="btn-row">
+          <button class="btn btn-primary flex-1" id="btnMidStart" disabled>▶ 开始自动辨识</button>
+          <button class="btn" id="btnMidShow">📋 读取暂存</button>
+        </div>
+      </div>
+
+      <!-- Stage 2: Live Progress -->
+      <div id="midPageProg" class="hidden">
+        <div class="card-title" id="midProgHdr">正在执行全自动电机参数辨识，请勿触碰转子...</div>
+        <div class="info-line mono" id="midLiveTelem">Id=+0.000A · Iq=+0.000A · Vd=+0.00V · RPM=+0.0</div>
+        <div class="mid-pbar">
+          <div class="mid-pbar-fill" id="midPbarFill"></div>
+          <div class="mid-pbar-pct mono" id="midPbarPct">5%</div>
+        </div>
+        <div class="mid-steps">
+          <div class="mid-step" id="midStep1"><span class="mid-step-ic" id="midSt1Ic">○</span><span class="mid-step-txt">1. 相电阻 Rs 与死区压降（3点 OLS 锁转子）</span><span class="mid-step-val" id="midSt1Val">等待</span></div>
+          <div class="mid-step" id="midStep2"><span class="mid-step-ic" id="midSt2Ic">○</span><span class="mid-step-txt">2. 相电感 Ls（高频方波正交解调）</span><span class="mid-step-val" id="midSt2Val">等待</span></div>
+          <div class="mid-step" id="midStep3"><span class="mid-step-ic" id="midSt3Ic">○</span><span class="mid-step-txt">3. 极对数 PP / 方向 / 电零点（有感正反扫）</span><span class="mid-step-val" id="midSt3Val">等待</span></div>
+          <div class="mid-step" id="midStep4"><span class="mid-step-ic" id="midSt4Ic">○</span><span class="mid-step-txt">4. 永磁磁链 Flux / KV / Kt（反电动势矢量）</span><span class="mid-step-val" id="midSt4Val">等待</span></div>
+          <div class="mid-step" id="midStep5"><span class="mid-step-ic" id="midSt5Ic">○</span><span class="mid-step-txt">5. 生成 IMC 电流环与无感 SMO 推荐整定</span><span class="mid-step-val" id="midSt5Val">等待</span></div>
+        </div>
+        <div class="mid-alert hidden" id="midFailBox"></div>
+        <div class="btn-row">
+          <button class="btn hidden" id="btnMidRetry">↻ 返回重设</button>
+          <button class="btn btn-danger flex-1" id="btnMidAbort">⛔ 中止辨识 (STOP)</button>
+        </div>
+      </div>
+
+      <!-- Stage 3: Review & Apply -->
+      <div id="midPageReview" class="hidden">
+        <div class="mid-pills">
+          <span class="pill ok" id="midPillQual">置信度 -- / 100</span>
+          <span class="pill" id="midPillKv">KV: --</span>
+          <span class="pill" id="midPillKt">Kt: --</span>
+        </div>
+        <div class="mid-warn-ok" id="midWarnBox">✓ 全部自检项通过，结果暂存于固件缓存，尚未覆盖当前参数。</div>
+        <div class="mid-tbl-wrap">
+          <table class="mid-tbl">
+            <thead>
+              <tr><th>参数项 / 说明</th><th>当前设定</th><th>辨识结果</th></tr>
+            </thead>
+            <tbody id="midTblBody"></tbody>
+          </table>
+        </div>
+        <div class="mid-opts">
+          <label class="mid-opt"><input type="checkbox" id="chkMidModel" checked><span>应用电机电气模型 (PP / Rs / Ls / Flux)</span></label>
+          <label class="mid-opt"><input type="checkbox" id="chkMidDt" checked><span>应用逆变器死区补偿 (dt_comp_ns)</span></label>
+          <label class="mid-opt" id="rowMidAlign"><input type="checkbox" id="chkMidAlign" checked><span>应用编码器方向与电零点对齐</span></label>
+          <label class="mid-opt"><input type="checkbox" id="chkMidTune" checked><span>应用推荐 IMC 电流环与无感 SMO 参数</span></label>
+          <label class="mid-opt smo-hint hidden" id="rowMidSwSmo"><input type="checkbox" id="chkMidSwSmo"><span>未检测到编码器：同时切换为无感 SMO (SENSORLESS)</span></label>
+        </div>
+        <div class="btn-row">
+          <button class="btn" id="btnMidRedo">↻ 重测</button>
+          <button class="btn btn-primary flex-1" id="btnMidApplyRam">✓ 应用到 RAM</button>
+          <button class="btn btn-ok flex-1" id="btnMidApplySave">💾 应用并保存 Flash</button>
+        </div>
+      </div>
+    </article>
+
     <article class="card">
       <div class="card-head">
         <div>
@@ -414,6 +527,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="/app.js?v=22"></script>
+<script src="/app.js?v=23"></script>
 </body>
 </html>

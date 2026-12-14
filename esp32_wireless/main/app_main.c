@@ -21,7 +21,7 @@ static const char *state_name(uint8_t s)
 {
     static const char *k[] = {
         "CAL_ADC", "READY", "BOOT", "ENC_CAL", "RUN",
-        "FAULT", "COG_CAL", "FRIC_CAL", "DT_CAL", "STEP_CAP"
+        "FAULT", "COG_CAL", "FRIC_CAL", "DT_CAL", "STEP_CAP", "MOTOR_ID"
     };
     return (s < sizeof(k) / sizeof(k[0])) ? k[s] : "?";
 }

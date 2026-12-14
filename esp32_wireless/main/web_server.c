@@ -138,7 +138,7 @@ void web_server_broadcast_ascii(const char *line)
     if (line == NULL || s_server == NULL || s_ws_count <= 0) {
         return;
     }
-    char buf[384];
+    char buf[512];
     size_t len = cmfoc_build_line_json(buf, sizeof(buf), line);
     if (len > 0U) {
         queue_ws_broadcast(buf, len);
