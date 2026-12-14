@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -358,9 +358,11 @@ class DashboardTab(QWidget):
         self._latest_pkt: Optional[BoardTelemetry] = None
         self._build_ui()
 
-        # 25 FPS smooth kinematic animation timer for both vector rotor dials
+        # 60 FPS GPU-accelerated smooth kinematic animation timer for both rotor dials
+        self._last_anim_t = time.perf_counter()
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(40)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._on_anim_tick)
         self._anim_timer.start()
 
@@ -405,14 +407,6 @@ class DashboardTab(QWidget):
         b_clr_all.clicked.connect(lambda: self._send("CLEAR ALL"))
         sync_bar.addWidget(b_clr_all, 1)
         l_lay.addLayout(sync_bar)
-
-        opt_bar = QHBoxLayout()
-        self._chk_sim_dial = QCheckBox("角度盘采用丝滑模拟动画（运行时不跟随高频抖动）")
-        self._chk_sim_dial.setChecked(True)
-        self._chk_sim_dial.toggled.connect(self._on_sim_dial_toggled)
-        opt_bar.addWidget(self._chk_sim_dial)
-        opt_bar.addStretch(1)
-        l_lay.addLayout(opt_bar)
         l_lay.addStretch(1)
 
         # Right pane: Oscilloscope
@@ -424,13 +418,12 @@ class DashboardTab(QWidget):
         splitter.setStretchFactor(1, 1)
         lay.addWidget(splitter)
 
-    def _on_sim_dial_toggled(self, checked: bool) -> None:
-        self.card_m1._dial.set_sim_mode(checked)
-        self.card_m2._dial.set_sim_mode(checked)
-
     def _on_anim_tick(self) -> None:
-        self.card_m1._dial.tick_animation(0.04)
-        self.card_m2._dial.tick_animation(0.04)
+        now = time.perf_counter()
+        dt = now - self._last_anim_t
+        self._last_anim_t = now
+        self.card_m1._dial.tick_animation(dt)
+        self.card_m2._dial.tick_animation(dt)
 
     def _on_text_tick(self) -> None:
         if self._latest_pkt is None:

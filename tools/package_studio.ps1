@@ -28,6 +28,8 @@ Write-Host "Packaging $name.exe via PyInstaller..."
     --workpath $work `
     --specpath $work `
     --hidden-import PySide6.QtSvg `
+    --hidden-import PySide6.QtOpenGL `
+    --hidden-import PySide6.QtOpenGLWidgets `
     --hidden-import pyqtgraph `
     --hidden-import serial.tools.list_ports `
     --exclude-module tkinter `

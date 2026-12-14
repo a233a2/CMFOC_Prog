@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import List, Optional
 
 from PySide6.QtCore import Qt, QTimer
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QTabWidget,
     QVBoxLayout,
@@ -52,6 +54,15 @@ class MainWindow(QMainWindow):
         self._hw_rev: Optional[str] = None
         self._fw_ver: Optional[str] = None
         self._mcu_name: Optional[str] = None
+
+        # Verified Save-to-Flash state machine (prevents silent / missed Flash writes)
+        self._save_pending = False
+        self._save_suppress_popup = False  # For automated headless tests if needed
+        self._save_timeout_timer = QTimer(self)
+        self._save_timeout_timer.setSingleShot(True)
+        self._save_timeout_timer.setInterval(3000)
+        self._save_timeout_timer.timeout.connect(self._on_save_timeout)
+
         self._build_ui()
         self._refresh_ports()
 
@@ -216,6 +227,8 @@ class MainWindow(QMainWindow):
             # Query board identity, parameters, CAN state, then start binary telemetry stream
             QTimer.singleShot(80, self._init_handshake)
         else:
+            self._save_pending = False
+            self._save_timeout_timer.stop()
             self._update_hw_badge(None, connected=False)
             self._pill_vbus.setText("24V --")
             self._pill_temp.setText("T --°/--°")
@@ -233,7 +246,73 @@ class MainWindow(QMainWindow):
             self._uart.send_command(f"TELEM BIN {hz}")
 
     def _send_cmd(self, cmd: str) -> None:
+        if cmd.strip().upper() == "SAVE":
+            if not self._uart.is_connected:
+                if not self._save_suppress_popup:
+                    QMessageBox.warning(
+                        self,
+                        "未连接驱动板",
+                        "当前未连接串口，无法保存到板载 Flash。\n请先连接 CMFOC 驱动板后再重试。",
+                    )
+                return
+            self._save_pending = True
+            self._save_timeout_timer.start()
+            self.tab_con.append_line("[FLASH] 正在写入板载 Bank 1 Flash，等待驱动板校验确认...")
         self._uart.send_command(cmd)
+
+    def _on_save_timeout(self) -> None:
+        if not self._save_pending:
+            return
+        self._save_pending = False
+        self.tab_con.append_line("[FLASH] ⚠ 保存超时：3 秒内未收到驱动板 OK SAVED 回执！")
+        if not self._save_suppress_popup:
+            QMessageBox.warning(
+                self,
+                "保存到 Flash 超时",
+                "已发送 SAVE 指令，但 3 秒内未收到驱动板的写入确认回执（OK SAVED）。\n\n"
+                "参数可能【未能成功保存】到 Flash，请检查串口连接后重试。",
+            )
+
+    def _handle_flash_save_reply(self, line: str) -> None:
+        if line.startswith("OK SAVED"):
+            was_pending = self._save_pending
+            self._save_pending = False
+            self._save_timeout_timer.stop()
+            kv = dict(re.findall(r"([A-Za-z0-9_]+)=([^\s]+)", line))
+            addr = kv.get("addr", "0x08200000")
+            saves = kv.get("saves", "?")
+            # Trigger BOARD readback so cached Flash info stays strictly in sync
+            self._uart.send_command("BOARD")
+            if was_pending and not self._save_suppress_popup:
+                QMessageBox.information(
+                    self,
+                    "已保存到 Flash",
+                    "驱动板已完成 Bank 1 Flash 擦写、CRC32 与 64-bit ECC 校验，参数已掉电保存！\n\n"
+                    f"• 存储地址：{addr}\n"
+                    f"• 累计写入次数：第 {saves} 次\n"
+                    "• 持久化范围：双轴电机模型 / PID / 限幅 / 零偏 / 补偿、CAN 配置、PWM 频率与死区",
+                )
+        elif self._save_pending and line.startswith("ERR STOP_BEFORE_SAVE"):
+            self._save_pending = False
+            self._save_timeout_timer.stop()
+            if not self._save_suppress_popup:
+                QMessageBox.warning(
+                    self,
+                    "保存被拒绝：电机正在运行",
+                    "驱动板拒绝了本次 Flash 写入（ERR STOP_BEFORE_SAVE）。\n\n"
+                    "为确保 Flash 擦写期间功率级安全，请先点击「停止 / STOP」让双路电机停机，"
+                    "然后再重新点击「保存到 Flash」！",
+                )
+        elif self._save_pending and line.startswith("ERR SAVE_FAIL"):
+            self._save_pending = False
+            self._save_timeout_timer.stop()
+            if not self._save_suppress_popup:
+                QMessageBox.critical(
+                    self,
+                    "保存到 Flash 失败",
+                    f"驱动板写入 Bank 1 Flash 时返回硬件错误：\n\n{line}\n\n"
+                    "参数未能保存，请检查供电稳定后重试。",
+                )
 
     def _on_space_estop(self) -> None:
         fw = self.focusWidget()
@@ -247,6 +326,7 @@ class MainWindow(QMainWindow):
 
     def _on_ascii_line(self, line: str) -> None:
         self.tab_con.append_line(line)
+        self._handle_flash_save_reply(line)
         ident = parse_board_identity(line)
         if ident:
             if "fw" in ident:
