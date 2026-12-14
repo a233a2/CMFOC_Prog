@@ -1512,7 +1512,11 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         }
         __disable_irq();
         for (unsigned i = 0U; i < 2U; ++i) {
-            if (mask & (1U << i)) { g_drv[i].foc.cfg.abz_cpr = cpr; }
+            if (mask & (1U << i)) {
+                g_drv[i].foc.cfg.abz_cpr      = cpr;
+                g_drv[i].foc.obs.seeded       = 0U;
+                g_drv[i].foc.obs.glitch_count = 0U;
+            }
         }
         __enable_irq();
         (void)snprintf(reply, sizeof(reply), "OK ABZ cpr=%lu mask=%lu\r\n", (unsigned long)cpr, (unsigned long)mask);

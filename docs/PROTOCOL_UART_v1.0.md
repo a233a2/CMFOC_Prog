@@ -55,7 +55,7 @@ All commands end with `\r\n` or `\n` and are case-insensitive. Axis selector `<m
 | **Targets** | `OPEN <m> <vq_V> <rpm> [vd_V]`, `IQ <m> <A>`, `RPM <m> <rpm>`, `POS <m> <deg>`, `MIT <m> <p> <v> <kp> <kd> <t>` |
 | **Motor/Sensor** | `MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb>`, `SENSOR <m> <AS5600\|SPI\|ABZ\|SENSORLESS>` |
 | **Tuning** | `TUNE <m> CUR <bw_hz>`, `TUNE <m> CURPI <kp> <ki>`, `TUNE <m> SPD <kp> <ki> [accel]`, `TUNE <m> POS <kp> <kd> [vmax]`, `TUNE <m> OBS <pll> <lpf> [lag_us]`, `TUNE <m> FF <0\|1>` |
-| **Limits/NVM** | `LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A]`, `DEFAULTS [m]`, `CAL <m>`, `SAVE`, `LOAD`, `ERASE` |
+| **Limits/NVM** | `LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm]`, `MAXRPM <m> <0\|60..60000>` (`0` = unlimited), `DEFAULTS [m]`, `CAL <m>`, `SAVE`, `LOAD`, `ERASE` |
 | **Anti-Cogging** | `COGCAL <1\|2>` (256-bin bidirectional ILC; repeat for iterative refinement), `COGCLEAR [m]`, `COGGAIN <m> <0..1.5>`, `COGDUMP <1\|2>` |
 | **Friction/Deadtime** | `FRICCAL <1\|2>`, `FRIC <m> <ON\|OFF>`, `FRICSET <m> <ic_mA> <bv_uA_rpm> [vtrans]`, `FRICDATA <1\|2>`, `DTCAL <1\|2>`, `DT <m> <ON\|OFF>`, `DTSET <m> <ns> [blend_mA]` |
 | **Auto Motor ID** | `MOTORID <1\|2> [I_test_A] [FULL\|STATIC]` (stages Rs+dt, Ls, PP+dir+zero, Flux+KV+Kt & recommended IMC/SMO without overwriting active config), `MOTORID SHOW <1\|2>`, `MOTORID APPLY <1\|2> [mask]` (`bit0=MODEL, bit1=DT, bit2=ALIGN, bit3=TUNING`) |

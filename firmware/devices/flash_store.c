@@ -295,17 +295,19 @@ static void apply_axis_record(const flash_axis_rec_t *r, foc_axis_t *ax, volatil
         }
     }
     if (r->enc_calibrated && ((r->enc_dir == 1) || (r->enc_dir == -1))) {
-        ax->obs.calibrated  = 1U;
+        /* Incremental ABZ loses mechanical origin on MCU reset; keep dir but require fresh ALIGN/CAL */
+        const bool is_incremental = (ax->cfg.sensor_type == (uint8_t)SENSOR_ABZ_ENC);
+        ax->obs.calibrated  = is_incremental ? 0U : 1U;
         ax->obs.dir         = r->enc_dir;
-        ax->obs.elec_zero   = r->elec_zero;
-        ax->obs.cal_err_deg = r->cal_err_deg;
-        ax->fast.calibrated = 1U;
+        ax->obs.elec_zero   = is_incremental ? 0.0f : r->elec_zero;
+        ax->obs.cal_err_deg = is_incremental ? 0.0f : r->cal_err_deg;
+        ax->fast.calibrated = ax->obs.calibrated;
         ax->fast.dir        = r->enc_dir;
-        ax->fast.elec_zero  = r->elec_zero;
-        t->enc_cal          = 1U;
+        ax->fast.elec_zero  = ax->obs.elec_zero;
+        t->enc_cal          = ax->obs.calibrated;
         t->enc_dir          = r->enc_dir;
-        t->enc_zero_mrad    = (int32_t)(r->elec_zero * 1000.0f + 0.5f);
-        t->cal_err_cdeg     = (int32_t)(r->cal_err_deg * 100.0f + 0.5f);
+        t->enc_zero_mrad    = (int32_t)(ax->obs.elec_zero * 1000.0f + 0.5f);
+        t->cal_err_cdeg     = (int32_t)(ax->obs.cal_err_deg * 100.0f + 0.5f);
     }
 }
 

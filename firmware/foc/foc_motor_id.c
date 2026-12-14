@@ -14,11 +14,11 @@
 #define MID_RS_AVG_TICKS        BSP_MS_TO_PWM_TICKS(200U)
 #define MID_RS_TOTAL_TICKS      (MID_RS_SETTLE_TICKS + MID_RS_AVG_TICKS)
 
-#define MID_PP_HOLD_TICKS       BSP_MS_TO_PWM_TICKS(300U)
-#define MID_PP_SWEEP_TICKS      BSP_MS_TO_PWM_TICKS(2000U)
-#define MID_PP_SETTLE_TICKS     BSP_MS_TO_PWM_TICKS(150U)
-#define MID_PP_TOTAL_TICKS      (MID_PP_SWEEP_TICKS + MID_PP_SETTLE_TICKS)
-#define MID_PP_ELEC_REVS        4.0f
+#define MID_PP_HOLD_TICKS       BSP_MS_TO_PWM_TICKS(350U)
+#define MID_PP_SETTLE_TICKS     BSP_MS_TO_PWM_TICKS(200U)
+#define MID_PP_ELEC_HZ          2.2f   /* Gentle 2.2 Hz electrical sweep (avoids cogging slip on low-Kt motors; 1 full mech rev cancels 100% eccentricity) */
+#define MID_PP_MAX_ELEC_REVS    28.0f  /* Safety ceiling for ultra-high-PP motors */
+#define MID_PP_STALL_ELEC_REVS  4.0f   /* Early stall check if encoder barely moves after 4 elec revs */
 
 #define MID_FLUX_PREP_TICKS     BSP_MS_TO_PWM_TICKS(180U)
 #define MID_FLUX_SETTLE_TICKS   BSP_MS_TO_PWM_TICKS(350U)
@@ -533,6 +533,8 @@ axis_fault_t foc_motor_id_step_20k(foc_axis_t *ax,
                         }
                         mid_setup_imc_gains(m);
                         m->theta_e      = 0.0f;
+                        m->pp_elec_span = 0.0f;
+                        m->pp_settling  = 0U;
                         m->ticks        = 0U;
                         m->zero_fwd_cnt = 0U;
                         m->zero_rev_cnt = 0U;
@@ -555,16 +557,26 @@ axis_fault_t foc_motor_id_step_20k(foc_axis_t *ax,
             break;
         }
         ++m->ticks;
-        const float id_ref = fminf(m->i_test_eff, 0.70f);
+        /* Low-R/high-KV drone motors (tiny Kt) need >= 0.80 A holding current to overcome cogging smoothly */
+        const float ocp_pp_cap = fminf(BSP_HARD_IQ_LIM_A * 0.85f,
+                                       fmaxf((float)ax->cfg.ocp_ma * 0.00055f, 0.30f));
+        const float id_floor   = (m->res_rs_ohm < 1.0f) ? fminf(0.80f, ocp_pp_cap) : 0.0f;
+        const float id_ref     = fminf(fmaxf(m->i_test_eff, id_floor), fminf(0.85f, ocp_pp_cap));
         mid_run_dq_pi(m, id_ref, 0.0f, id, iq, v_max, &vd, &vq);
         use_dt = (m->res_rs_ohm >= 0.8f);
 
-        const float mr_now = ax->fast.frac_rad;
+        const float mr_now   = ax->fast.frac_rad;
+        const float step_te  = (MID_PP_ELEC_HZ * FOC_TWO_PI) * BSP_PWM_DT_S;
+        const float max_te   = MID_PP_MAX_ELEC_REVS * FOC_TWO_PI;
+        const float zero_bin = FOC_TWO_PI / (float)FOC_MID_ZERO_PTS;
+
         if (m->stage == (uint8_t)MID_STAGE_PP_HOLD) {
             if (m->ticks >= MID_PP_HOLD_TICKS) {
                 m->prev_mech_rad = mr_now;
                 m->mech_accum    = 0.0f;
                 m->theta_e       = 0.0f;
+                m->pp_elec_span  = 0.0f;
+                m->pp_settling   = 0U;
                 m->ticks         = 0U;
                 m->stage         = (uint8_t)MID_STAGE_PP_FWD;
             }
@@ -573,50 +585,69 @@ axis_fault_t foc_motor_id_step_20k(foc_axis_t *ax,
             m->prev_mech_rad = mr_now;
             m->mech_accum   += dm;
 
-            const float step_te = (MID_PP_ELEC_REVS * FOC_TWO_PI) / (float)MID_PP_SWEEP_TICKS;
-            if (m->ticks <= MID_PP_SWEEP_TICKS) {
+            if (!m->pp_settling) {
                 m->theta_e += step_te;
-                omega_e     = step_te * (float)BSP_PWM_HZ;
-                const uint32_t stride = MID_PP_SWEEP_TICKS / FOC_MID_ZERO_PTS;
+                omega_e     = MID_PP_ELEC_HZ * FOC_TWO_PI;
+                const float abs_m = fabsf(m->mech_accum);
+
+                /* Sample elec_zero uniformly across the 360-deg mechanical circle so 1x eccentricity cancels */
                 if ((m->zero_fwd_cnt < FOC_MID_ZERO_PTS) &&
-                    ((m->ticks % stride) == (stride / 2U))) {
+                    (abs_m >= (((float)m->zero_fwd_cnt + 0.5f) * zero_bin))) {
                     m->zero_fwd_te[m->zero_fwd_cnt] = foc_wrap_pi(m->theta_e);
                     m->zero_fwd_mr[m->zero_fwd_cnt] = mr_now;
                     ++m->zero_fwd_cnt;
                 }
-            }
-            if (m->ticks >= MID_PP_TOTAL_TICKS) {
-                m->d_mech_fwd = m->mech_accum;
-                m->ticks      = 0U;
-                m->stage      = (uint8_t)MID_STAGE_PP_REV;
+
+                /* Fail fast if rotor/encoder is stalled after 4 electrical revolutions */
+                if ((m->theta_e >= (MID_PP_STALL_ELEC_REVS * FOC_TWO_PI)) && (abs_m < 0.08f)) {
+                    mid_fail(m, 3U, FOC_MID_ERR_PP_FAIL, done_fail);
+                    break;
+                }
+
+                /* Stop once we complete 1 full 360-deg mechanical revolution (or reach safety ceiling) */
+                if ((abs_m >= FOC_TWO_PI) || (m->theta_e >= max_te)) {
+                    m->pp_elec_span = m->theta_e;
+                    m->pp_settling  = 1U;
+                    m->ticks        = 0U;
+                }
+            } else if (m->ticks >= MID_PP_SETTLE_TICKS) {
+                m->d_mech_fwd  = m->mech_accum;
+                m->pp_settling = 0U;
+                m->ticks       = 0U;
+                m->stage       = (uint8_t)MID_STAGE_PP_REV;
             }
         } else {
             const float dm   = foc_wrap_pi(mr_now - m->prev_mech_rad);
             m->prev_mech_rad = mr_now;
             m->mech_accum   += dm;
 
-            const float step_te = (MID_PP_ELEC_REVS * FOC_TWO_PI) / (float)MID_PP_SWEEP_TICKS;
-            if (m->ticks <= MID_PP_SWEEP_TICKS) {
-                m->theta_e -= step_te;
-                omega_e     = -step_te * (float)BSP_PWM_HZ;
-                const uint32_t stride = MID_PP_SWEEP_TICKS / FOC_MID_ZERO_PTS;
+            if (!m->pp_settling) {
+                if (m->theta_e > step_te) {
+                    m->theta_e -= step_te;
+                    omega_e     = -(MID_PP_ELEC_HZ * FOC_TWO_PI);
+                } else {
+                    m->theta_e     = 0.0f;
+                    m->pp_settling = 1U;
+                    m->ticks       = 0U;
+                }
+                const float rev_m = fabsf(m->mech_accum - m->d_mech_fwd);
                 if ((m->zero_rev_cnt < FOC_MID_ZERO_PTS) &&
-                    ((m->ticks % stride) == (stride / 2U))) {
+                    (rev_m >= (((float)m->zero_rev_cnt + 0.5f) * zero_bin))) {
                     m->zero_rev_te[m->zero_rev_cnt] = foc_wrap_pi(m->theta_e);
                     m->zero_rev_mr[m->zero_rev_cnt] = mr_now;
                     ++m->zero_rev_cnt;
                 }
-            }
-            if (m->ticks >= MID_PP_TOTAL_TICKS) {
+            } else if (m->ticks >= MID_PP_SETTLE_TICKS) {
                 m->d_mech_rev = m->mech_accum - m->d_mech_fwd;
                 const float af     = fabsf(m->d_mech_fwd);
                 const float ar     = fabsf(m->d_mech_rev);
                 const float d_mech = 0.5f * (af + ar);
-                if ((d_mech < 0.25f) || ((m->d_mech_fwd * m->d_mech_rev) >= 0.0f)) {
+                if ((d_mech < 0.25f) || (m->pp_elec_span < (0.75f * FOC_TWO_PI)) ||
+                    ((m->d_mech_fwd * m->d_mech_rev) >= 0.0f)) {
                     mid_fail(m, 3U, FOC_MID_ERR_PP_FAIL, done_fail);
                     break;
                 }
-                const float pp_est  = (MID_PP_ELEC_REVS * FOC_TWO_PI) / d_mech;
+                const float pp_est  = m->pp_elec_span / d_mech;
                 const int   pp_i    = (int)(pp_est + 0.5f);
                 const float pp_err  = fabsf(pp_est - (float)pp_i);
                 const float sym_err = fabsf(af - ar) / d_mech;
@@ -643,7 +674,7 @@ axis_fault_t foc_motor_id_step_20k(foc_axis_t *ax,
 
     case MID_STAGE_PP_CALC: {
         /* Compute friction-cancelled circular mean elec_zero incrementally (4 samples/tick < 1 us!) */
-        const float id_ref = fminf(m->i_test_eff, 0.70f);
+        const float id_ref = fminf(m->i_test_eff, 0.85f);
         mid_run_dq_pi(m, id_ref, 0.0f, id, iq, v_max, &vd, &vq);
         use_dt = (m->res_rs_ohm >= 0.8f);
 

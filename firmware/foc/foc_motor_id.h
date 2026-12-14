@@ -16,7 +16,7 @@
  * Stages:
  *   1. Adaptive voltage ramp + 3-point locked-rotor OLS -> Rs & deadtime (dt_comp_ns)
  *   2. DC-biased high-frequency square-wave injection + quadrature DFT -> Ls
- *   3. (Sensored FULL only) Bidirectional 4-elec-rev sweep -> PP, dir, elec_zero
+ *   3. (Sensored FULL only) Bidirectional 1-full-mech-rev sweep -> PP, dir, elec_zero
  *   4. (FULL only) Adaptive closed-loop I/f spin -> BEMF vector magnitude -> Flux, KV, Kt
  *   5. Safe IMC current-loop & SMO gain recommendations (held in staging until user APPLY)
  * ========================================================================== */
@@ -135,12 +135,14 @@ typedef struct {
     float    ls_s_sum;
     uint32_t ls_samples;
 
-    /* Stage 3: Bidirectional PP + zero capture */
+    /* Stage 3: Bidirectional 1-full-mech-rev PP + zero capture */
     float    theta_e;
+    float    pp_elec_span;
     float    prev_mech_rad;
     float    mech_accum;
     float    d_mech_fwd;
     float    d_mech_rev;
+    uint8_t  pp_settling;
     uint8_t  zero_fwd_cnt;
     uint8_t  zero_rev_cnt;
     uint8_t  zero_calc_idx;

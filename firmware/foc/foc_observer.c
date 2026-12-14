@@ -83,10 +83,13 @@ axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
                 if (bridge_active) {
                     return FAULT_ENC_LOSS;
                 }
+                /* Re-seed cleanly to new angle (must also update pred_frac so line 104 doesn't revert it!) */
+                pred_frac          = meas_rad;
                 obs->frac_rad      = meas_rad;
                 obs->prev_meas_rad = meas_rad;
                 obs->pll_omega     = 0.0f;
                 obs->omega_fast    = 0.0f;
+                obs->omega_filt    = 0.0f;
                 obs->glitch_count  = 0U;
             }
             err = 0.0f;
