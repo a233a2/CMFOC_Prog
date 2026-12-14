@@ -34,8 +34,10 @@
 
 #define VECT_TAB_OFFSET   (uint32_t)0x00            /* vector table base offset */
  
-/* CMFOC3 LED bring-up: use IRC16M only; external crystal and PLL are not enabled. */
-#if defined(CMFOC3_CLOCK_120M)
+/* CMFOC3 system clock selection (default 200 MHz on 8 MHz HXTAL with IRC16M fallback). */
+#if defined(CMFOC3_CLOCK_200M)
+#define __SYSTEM_CLOCK_200M_PLL_8M_HXTAL        (uint32_t)(200000000)
+#elif defined(CMFOC3_CLOCK_120M)
 #define __SYSTEM_CLOCK_120M_PLL_IRC16M          (uint32_t)(120000000)
 #else
 #define __SYSTEM_CLOCK_IRC16M                   (uint32_t)(__IRC16M)
@@ -842,16 +844,17 @@ static void system_clock_200m_8m_hxtal(void)
         stab_flag = (RCU_CTL & RCU_CTL_HXTALSTB);
     }while((0U == stab_flag) && (HXTAL_STARTUP_TIMEOUT != timeout));
 
-    /* if fail */
+    /* If HXTAL fails to start (e.g., unpopulated crystal), safely fall back to IRC16M -> 200 MHz */
+    uint32_t use_hxtal = 1U;
     if(0U == (RCU_CTL & RCU_CTL_HXTALSTB)){
-        while(1){
-        }
+        RCU_CTL &= ~RCU_CTL_HXTALEN;
+        use_hxtal = 0U;
     }
          
     RCU_APB1EN |= RCU_APB1EN_PMUEN;
     PMU_CTL |= PMU_CTL_LDOVS;
 
-    /* HXTAL is stable */
+    /* Clock source is stable */
     /* AHB = SYSCLK */
     RCU_CFG0 |= RCU_AHB_CKSYS_DIV1;
     /* APB2 = AHB/2 */
@@ -859,9 +862,16 @@ static void system_clock_200m_8m_hxtal(void)
     /* APB1 = AHB/4 */
     RCU_CFG0 |= RCU_APB1_CKAHB_DIV4;
 
-    /* Configure the main PLL, PSC = 8, PLL_N = 400, PLL_P = 2, PLL_Q = 9 */ 
-    RCU_PLL = (8U | (400U << 6U) | (((2U >> 1U) - 1U) << 16U) |
-                   (RCU_PLLSRC_HXTAL) | (9U << 24U));
+    /* Configure the main PLL: VCO = 400 MHz, PLL_P = 2 -> 200 MHz, PLL_Q = 9 */
+    if(0U != use_hxtal){
+        /* HXTAL (8 MHz): PSC = 8, PLL_N = 400, PLL_P = 2, PLL_Q = 9 */
+        RCU_PLL = (8U | (400U << 6U) | (((2U >> 1U) - 1U) << 16U) |
+                       (RCU_PLLSRC_HXTAL) | (9U << 24U));
+    } else {
+        /* Fallback IRC16M (16 MHz): PSC = 16, PLL_N = 400, PLL_P = 2, PLL_Q = 9 */
+        RCU_PLL = (16U | (400U << 6U) | (((2U >> 1U) - 1U) << 16U) |
+                       (RCU_PLLSRC_IRC16M) | (9U << 24U));
+    }
 
     /* enable PLL */
     RCU_CTL |= RCU_CTL_PLLEN;

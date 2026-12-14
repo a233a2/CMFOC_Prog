@@ -55,7 +55,7 @@ class TuningTab(QWidget):
         bar.addWidget(self._cmb_axis)
 
         btn_read = QPushButton("↻ 读取 RAM 参数")
-        btn_read.clicked.connect(lambda: self._send("PARAMS ALL"))
+        btn_read.clicked.connect(self._read_all_ram)
         bar.addWidget(btn_read)
 
         btn_apply_all = QPushButton("应用全部参数 (RAM)")
@@ -92,7 +92,8 @@ class TuningTab(QWidget):
         grid.addWidget(self._build_speed_pos_card(), 1, 0)
         grid.addWidget(self._build_observer_limit_card(), 1, 1)
         grid.addWidget(self._build_smo_abz_card(), 2, 0, 1, 2)
-        grid.setRowStretch(3, 1)
+        grid.addWidget(self._build_pwm_hw_card(), 3, 0, 1, 2)
+        grid.setRowStretch(4, 1)
 
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
@@ -450,6 +451,81 @@ class TuningTab(QWidget):
         lay.addLayout(row)
         return f
 
+    def _build_pwm_hw_card(self) -> QFrame:
+        f, lay = self._card(
+            "PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
+            "双路 180° 错相中心对齐 PWM（10–30 kHz）与硬件互补死区（100–1500 ns，4 段 DTCFG 向上安全取整）；改后点击「保存到 Flash」可掉电记忆",
+        )
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_pwm_hz = QSpinBox()
+        self._spn_pwm_hz.setRange(10000, 30000)
+        self._spn_pwm_hz.setSingleStep(1000)
+        self._spn_pwm_hz.setSuffix(" Hz")
+        self._spn_pwm_hz.setValue(20000)
+
+        self._spn_hw_dt = QSpinBox()
+        self._spn_hw_dt.setRange(100, 1500)
+        self._spn_hw_dt.setSingleStep(10)
+        self._spn_hw_dt.setSuffix(" ns")
+        self._spn_hw_dt.setValue(500)
+
+        g.addWidget(QLabel("PWM 载波频率:"), 0, 0)
+        g.addWidget(self._spn_pwm_hz, 0, 1)
+
+        freq_row = QHBoxLayout()
+        freq_row.setSpacing(6)
+        for khz in (10, 15, 20, 25, 30):
+            b = QPushButton(f"{khz} kHz")
+            b.clicked.connect(lambda _=False, hz=khz * 1000: self._spn_pwm_hz.setValue(hz))
+            freq_row.addWidget(b)
+        freq_row.addStretch(1)
+        g.addLayout(freq_row, 0, 2, 1, 4)
+
+        g.addWidget(QLabel("硬件死区时间:"), 1, 0)
+        g.addWidget(self._spn_hw_dt, 1, 1)
+
+        dt_row = QHBoxLayout()
+        dt_row.setSpacing(6)
+        for ns in (300, 500, 800, 1000):
+            b = QPushButton(f"{ns} ns")
+            b.clicked.connect(lambda _=False, v=ns: self._spn_hw_dt.setValue(v))
+            dt_row.addWidget(b)
+        dt_row.addStretch(1)
+        g.addLayout(dt_row, 1, 2, 1, 4)
+
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_apply_pwm = QPushButton("应用 PWM / 死区 (RAM)")
+        btn_apply_pwm.setObjectName("PrimaryBtn")
+        btn_apply_pwm.clicked.connect(self._apply_pwmcfg)
+        btn_def_pwm = QPushButton("恢复默认 (20k / 500ns)")
+        btn_def_pwm.clicked.connect(self._reset_pwmcfg)
+        self._lbl_pwm_info = QLabel("当前硬件: 20000 Hz (TOP=5000) · 死区 500 ns · ADC 33.3 MHz")
+        self._lbl_pwm_info.setProperty("class", "Pill")
+        row.addWidget(btn_apply_pwm)
+        row.addWidget(btn_def_pwm)
+        row.addStretch(1)
+        row.addWidget(self._lbl_pwm_info)
+        lay.addLayout(row)
+        return f
+
+    def _read_all_ram(self) -> None:
+        self._send("PARAMS ALL")
+        self._send("PWMCFG")
+
+    def _apply_pwmcfg(self) -> None:
+        self._send(f"PWMCFG {self._spn_pwm_hz.value()} {self._spn_hw_dt.value()}")
+        self._send("VERSION")
+
+    def _reset_pwmcfg(self) -> None:
+        self._spn_pwm_hz.setValue(20000)
+        self._spn_hw_dt.setValue(500)
+        self._apply_pwmcfg()
+
     def _apply_motor(self) -> None:
         ax = self._axis_token()
         self._send(
@@ -551,10 +627,32 @@ class TuningTab(QWidget):
     def _restore_defaults(self) -> None:
         self._send(f"DEFAULTS {self._axis_token()}")
         self._send("PARAMS ALL")
+        self._send("PWMCFG")
 
     def handle_ascii_line(self, line: str) -> None:
         if self._id_dialog is not None:
             self._id_dialog.handle_ascii_line(line)
+        if line.startswith("PWMCFG ") or line.startswith("OK PWMCFG "):
+            kv = _parse_kv(line)
+            try:
+                if "min_hz" in kv and "max_hz" in kv:
+                    self._spn_pwm_hz.setRange(int(kv["min_hz"]), int(kv["max_hz"]))
+                if "min_dt" in kv and "max_dt" in kv:
+                    self._spn_hw_dt.setRange(int(kv["min_dt"]), int(kv["max_dt"]))
+                hz = int(kv.get("pwm_hz", str(self._spn_pwm_hz.value())))
+                dt = int(kv.get("dt_ns", str(self._spn_hw_dt.value())))
+                dt_act = int(kv.get("dt_act_ns", str(dt)))
+                top = int(kv.get("top", "5000"))
+                adc = kv.get("adc_mhz", "33.3")
+                self._spn_pwm_hz.setValue(hz)
+                self._spn_hw_dt.setValue(dt)
+                dt_txt = f"{dt_act} ns" if dt_act == dt else f"{dt}→{dt_act} ns"
+                self._lbl_pwm_info.setText(
+                    f"当前硬件: {hz} Hz (TOP={top}) · 死区 {dt_txt} · ADC {adc} MHz"
+                )
+            except ValueError:
+                pass
+            return
         if line.startswith("BOARD "):
             kv = _parse_kv(line)
             if "hard_iq" in kv:

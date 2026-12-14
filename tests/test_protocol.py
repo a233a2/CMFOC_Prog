@@ -164,6 +164,12 @@ class TestProtocols(unittest.TestCase):
         pong = parse_board_identity("PONG CMFOC_Prog1.0 proto=1.0 hw=CMFOC3.1")
         self.assertEqual(pong["hw"], "CMFOC3.1")
 
+        v31_200 = parse_board_identity(
+            "VERSION release=CMFOC_Prog1.0 fw=1.0.0 proto=1.0 hw=CMFOC3.1 mcu=GD32F527RMT7 core_hz=200000000 pwm_hz=25000 dt_ns=400 baud=1500000 clk=HXTAL"
+        )
+        self.assertEqual(v31_200["hw"], "CMFOC3.1")
+        self.assertEqual(v31_200["mcu"], "GD32F527RMT7")
+
         self.assertEqual(parse_board_identity("OK START mask=3"), {})
 
     def test_motor_id_event_parsing(self) -> None:

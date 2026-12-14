@@ -13,33 +13,59 @@
  * ========================================================================== */
 
 /* ---- System & Control Timing -------------------------------------------- */
+#if defined(CMFOC3_CLOCK_200M)
+#define BSP_CORE_HZ             200000000U
+#elif defined(CMFOC3_CLOCK_120M)
 #define BSP_CORE_HZ             120000000U
-#define BSP_APB2_HZ             (BSP_CORE_HZ / 2U)     /* 60 MHz */
-#define BSP_APB1_HZ             (BSP_CORE_HZ / 4U)     /* 30 MHz */
+#else
+#define BSP_CORE_HZ             16000000U
+#endif
+#define BSP_APB2_HZ             (BSP_CORE_HZ / 2U)     /* 100 MHz @ 200M */
+#define BSP_APB1_HZ             (BSP_CORE_HZ / 4U)     /* 50 MHz @ 200M */
 #if defined(CMFOC_HW_REV_31)
 /* CMFOC 3.1 allocates TIMER1 to M1 ABZ (PA15/PB3) and TIMER4 to M2 ABZ (PA0/PA1),
- * so the 32-bit free-running timebase uses lock-free 120 MHz SysTick (zero SWD/DWT dependency). */
-#define BSP_TIMEBASE_HZ         BSP_CORE_HZ            /* 120 MHz SysTick */
-#define BSP_ISR_INTERVAL_NOM    (BSP_TIMEBASE_HZ / BSP_PWM_HZ) /* 6000 */
-#define BSP_ISR_INTERVAL_TOL    500U
+ * so the 32-bit free-running timebase uses lock-free SysTick @ BSP_CORE_HZ (zero SWD/DWT dependency). */
+#define BSP_TIMEBASE_HZ         BSP_CORE_HZ            /* 200 MHz SysTick */
 #else
-#define BSP_TIMEBASE_HZ         (BSP_APB1_HZ * 2U)     /* 60 MHz TIMER1 (CMFOC 3.0) */
-#define BSP_ISR_INTERVAL_NOM    (BSP_TIMEBASE_HZ / BSP_PWM_HZ) /* 3000 */
-#define BSP_ISR_INTERVAL_TOL    250U
+#define BSP_TIMEBASE_HZ         (BSP_APB1_HZ * 2U)     /* 100 MHz TIMER1 (CMFOC 3.0) */
 #endif
 #define BSP_TIMER1_HZ           BSP_TIMEBASE_HZ        /* Backward-compatible alias */
 
-#define BSP_PWM_HZ              20000U
-#define BSP_PWM_DT_S            (1.0f / (float)BSP_PWM_HZ)
-#define BSP_PWM_TOP             (BSP_CORE_HZ / (2U * BSP_PWM_HZ)) /* 3000 */
-#define BSP_DEADTIME_TICKS      60U                               /* 500 ns */
-#define BSP_MIN_WRITE_TICKS     100U
+/* Runtime-adjustable PWM frequency & hardware deadtime envelopes */
+#define BSP_PWM_DEFAULT_HZ      20000U
+#define BSP_PWM_MIN_HZ          10000U
+#define BSP_PWM_MAX_HZ          30000U
+#define BSP_DEADTIME_DEFAULT_NS 500U
+#define BSP_DEADTIME_MIN_NS     100U
+#define BSP_DEADTIME_MAX_NS     1500U
+
+/* Live cached PWM / timing parameters (updated atomically while bridges are OFF) */
+extern uint32_t g_bsp_pwm_req_hz;
+extern uint32_t g_bsp_pwm_hz;
+extern float    g_bsp_pwm_dt_s;
+extern uint32_t g_bsp_pwm_top;
+extern uint16_t g_bsp_deadtime_req_ns;
+extern uint16_t g_bsp_deadtime_act_ns;
+extern uint8_t  g_bsp_deadtime_dtg;
+extern uint32_t g_bsp_isr_interval_nom;
+extern uint32_t g_bsp_isr_interval_tol;
+
+#define BSP_PWM_REQ_HZ          (g_bsp_pwm_req_hz)
+#define BSP_PWM_HZ              (g_bsp_pwm_hz)
+#define BSP_PWM_DT_S            (g_bsp_pwm_dt_s)
+#define BSP_PWM_TOP             (g_bsp_pwm_top)
+#define BSP_DEADTIME_NS         (g_bsp_deadtime_req_ns)
+#define BSP_DEADTIME_ACT_NS     (g_bsp_deadtime_act_ns)
+#define BSP_DEADTIME_TICKS      (g_bsp_deadtime_dtg)
+#define BSP_ISR_INTERVAL_NOM    (g_bsp_isr_interval_nom)
+#define BSP_ISR_INTERVAL_TOL    (g_bsp_isr_interval_tol)
+#define BSP_MIN_WRITE_TICKS     (BSP_CORE_HZ / 1200000U)          /* 0.83 us guard before valley */
 #define BSP_OFFSET_SAMPLES      256U
 
-#define BSP_OUTER_DIV           10U                    /* 2 kHz encoder + outer loop */
-#define BSP_OUTER_HZ            (BSP_PWM_HZ / BSP_OUTER_DIV)
+/* Fixed 2 kHz outer loop (decoupled from adjustable PWM carrier frequency) */
+#define BSP_OUTER_HZ            2000U
 #define BSP_OUTER_DT_S          (1.0f / (float)BSP_OUTER_HZ)
-#define BSP_MS_TO_PWM_TICKS(ms) ((uint32_t)(ms) * (BSP_PWM_HZ / 1000U))
+#define BSP_MS_TO_PWM_TICKS(ms) ((((uint32_t)(ms) * g_bsp_pwm_hz) + 500U) / 1000U)
 
 /* ---- Analog Calibration (10 mOhm + INA181A1 20 V/V = 0.20 V/A) ---------- */
 #define BSP_BUS_MV_PER_COUNT    ((3300.0f * 13.4f) / 4095.0f)
@@ -64,7 +90,7 @@
 #define BSP_HARD_CAL_A          0.80f
 
 /* ---- Communication Defaults --------------------------------------------- */
-/* 1.5 Mbps: APB1=30 MHz -> exact integer divider 20 (0.00% baud error!) */
+/* 1.5 Mbps: APB1=50 MHz on 8 MHz HXTAL -> +1.01% exact crystal-locked baud error */
 #define BSP_UART_DEFAULT_BAUD   1500000U
 #define BSP_CAN_DEFAULT_KBPS    1000U
 
@@ -110,6 +136,7 @@ void     bsp_led_on(void);
 void     bsp_led_off(void);
 void     bsp_led_set(bool on);
 
+const char *bsp_board_clock_source_name(void);
 uint32_t bsp_millis(void);
 void     bsp_delay_ms(uint32_t ms);
 uint32_t bsp_dwt_cycles(void);

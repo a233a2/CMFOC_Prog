@@ -276,12 +276,14 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
     }
 
     if ((t->state == AXIS_CALIBRATE_ADC) || (t->state == AXIS_READY)) {
+        const uint32_t stable_req = BSP_PWM_HZ / 5U;
         if (bus_ready_ok(bus_mv) && flt_ok) {
-            if (d->stable_ticks < (BSP_PWM_HZ / 5U)) { ++d->stable_ticks; }
+            if (d->stable_ticks < stable_req) { ++d->stable_ticks; }
+            else if (d->stable_ticks > stable_req) { d->stable_ticks = stable_req; }
         } else {
             d->stable_ticks = 0U;
         }
-        if (d->stable_ticks != (BSP_PWM_HZ / 5U)) { goto done_isr; }
+        if (d->stable_ticks < stable_req) { goto done_isr; }
 
         if (t->state == AXIS_CALIBRATE_ADC) {
             step_adc_cal(d, s->raw_u, s->raw_v);
@@ -643,20 +645,36 @@ static bool any_bridge_active(void)
         if ((g_board.ax[i].bridge_on != 0U) ||
             (st == AXIS_BOOTSTRAP) || (st == AXIS_ENC_CAL) ||
             (st == AXIS_COG_CAL)   || (st == AXIS_FRIC_CAL) ||
-            (st == AXIS_DT_CAL)    || (st == AXIS_STEP_CAP)) {
+            (st == AXIS_DT_CAL)    || (st == AXIS_STEP_CAP) ||
+            (st == AXIS_MOTOR_ID)) {
             return true;
         }
     }
     return false;
 }
 
+static void reply_pwmcfg(void)
+{
+    const uint32_t adc_khz = bsp_pwm_adc_clock_khz();
+    char buf[208];
+    (void)snprintf(buf, sizeof(buf),
+        "PWMCFG pwm_hz=%lu act_hz=%lu dt_ns=%u dt_act_ns=%u top=%lu adc_mhz=%lu.%u min_hz=%u max_hz=%u min_dt=%u max_dt=%u\r\n",
+        (unsigned long)BSP_PWM_REQ_HZ, (unsigned long)BSP_PWM_HZ,
+        (unsigned)BSP_DEADTIME_NS, (unsigned)BSP_DEADTIME_ACT_NS,
+        (unsigned long)BSP_PWM_TOP, (unsigned long)(adc_khz / 1000U), (unsigned)((adc_khz % 1000U) / 100U),
+        (unsigned)BSP_PWM_MIN_HZ, (unsigned)BSP_PWM_MAX_HZ,
+        (unsigned)BSP_DEADTIME_MIN_NS, (unsigned)BSP_DEADTIME_MAX_NS);
+    (void)bsp_uart_puts(buf);
+}
+
 static void reply_version(void)
 {
-    char buf[192];
+    char buf[224];
     (void)snprintf(buf, sizeof(buf),
-        "VERSION release=%s fw=%s proto=%s hw=%s mcu=GD32F527RMT7 core_hz=%lu pwm_hz=%u baud=%lu\r\n",
+        "VERSION release=%s fw=%s proto=%s hw=%s mcu=GD32F527RMT7 core_hz=%lu pwm_hz=%lu dt_ns=%u baud=%lu clk=%s\r\n",
         CMFOC_RELEASE_TAG, CMFOC_FW_VERSION_STR, CMFOC_PROTO_VER_STR, CMFOC_HW_REV_STR,
-        (unsigned long)BSP_CORE_HZ, (unsigned)BSP_PWM_HZ, (unsigned long)bsp_uart_get_baud());
+        (unsigned long)BSP_CORE_HZ, (unsigned long)BSP_PWM_REQ_HZ, (unsigned)BSP_DEADTIME_NS,
+        (unsigned long)bsp_uart_get_baud(), bsp_board_clock_source_name());
     (void)bsp_uart_puts(buf);
 }
 
@@ -666,10 +684,10 @@ static void reply_board(void)
     flash_store_info_t fi;
     bsp_uart_get_stats(&us);
     flash_store_get_info(&fi);
-    char buf[320];
+    char buf[352];
     (void)snprintf(buf, sizeof(buf),
         "BOARD release=%s hw=%s vbus=%lu.%03luV flt_ok=%u T1=%ld.%01ldC T2=%ld.%01ldC "
-        "hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA enc_us=%lu flash=%u(saves=%lu,cog=%u) "
+        "hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA pwm_hz=%lu dt_ns=%u enc_us=%lu flash=%u(saves=%lu,cog=%u) "
         "uart_baud=%lu rxerr=%lu txdrop=%lu uptime_ms=%lu\r\n",
         CMFOC_RELEASE_TAG, CMFOC_HW_REV_STR,
         (unsigned long)(g_board.bus_mv / 1000U), (unsigned long)(g_board.bus_mv % 1000U),
@@ -677,6 +695,7 @@ static void reply_board(void)
         (long)(bsp_temp_get_c10(0U) / 10), (long)labs((long)(bsp_temp_get_c10(0U) % 10)),
         (long)(bsp_temp_get_c10(1U) / 10), (long)labs((long)(bsp_temp_get_c10(1U) % 10)),
         (double)BSP_HARD_IQ_LIM_A, (double)BSP_HARD_VLIM_V, (unsigned)BSP_HARD_OCP_MA,
+        (unsigned long)BSP_PWM_REQ_HZ, (unsigned)BSP_DEADTIME_NS,
         (unsigned long)g_board.enc_loop_us_max,
         fi.valid ? 1U : 0U, (unsigned long)fi.save_count, fi.cog_valid ? 1U : 0U,
         (unsigned long)us.baud, (unsigned long)us.rx_errors, (unsigned long)us.tx_drops,
@@ -1578,15 +1597,83 @@ static void handle_cli(char *cmd, uint32_t now_ms)
             if (mask & (1U << i)) { foc_config_set_defaults(&g_drv[i].foc.cfg); }
         }
         __enable_irq();
+        if ((mask == 3U) && !any_bridge_active() &&
+            ((BSP_PWM_REQ_HZ != BSP_PWM_DEFAULT_HZ) || (BSP_DEADTIME_NS != BSP_DEADTIME_DEFAULT_NS))) {
+            (void)bsp_pwm_reconfigure(BSP_PWM_DEFAULT_HZ, BSP_DEADTIME_DEFAULT_NS);
+            bsp_delay_ms(2U);
+            g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
+            g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
+        }
         (void)snprintf(reply, sizeof(reply), "OK DEFAULTS mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+    } else if ((strcmp(s, "PWMCFG") == 0) || (strncmp(s, "PWMCFG ", 7U) == 0)) {
+        const char *p = (s[6] == '\0') ? "" : skip_ws(s + 7);
+        if ((*p == '\0') || (strcmp(p, "SHOW") == 0)) {
+            reply_pwmcfg();
+            return;
+        }
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_PWMCFG\r\n"); return; }
+        char *ep = NULL;
+        const uint32_t hz = (uint32_t)strtoul(p, &ep, 10);
+        const char *p2 = (ep != NULL) ? skip_ws(ep) : "";
+        const uint32_t dt = (*p2 != '\0') ? (uint32_t)strtoul(p2, NULL, 10) : (uint32_t)BSP_DEADTIME_NS;
+        if ((hz < BSP_PWM_MIN_HZ) || (hz > BSP_PWM_MAX_HZ) ||
+            (dt < BSP_DEADTIME_MIN_NS) || (dt > BSP_DEADTIME_MAX_NS)) {
+            (void)snprintf(reply, sizeof(reply),
+                "ERR PWMCFG <hz:%u..%u> [deadtime_ns:%u..%u]\r\n",
+                (unsigned)BSP_PWM_MIN_HZ, (unsigned)BSP_PWM_MAX_HZ,
+                (unsigned)BSP_DEADTIME_MIN_NS, (unsigned)BSP_DEADTIME_MAX_NS);
+            (void)bsp_uart_puts(reply);
+            return;
+        }
+        if (!bsp_pwm_reconfigure(hz, (uint16_t)dt)) {
+            (void)bsp_uart_puts("ERR PWMCFG_RECONFIG_FAIL\r\n");
+            return;
+        }
+        bsp_delay_ms(2U);
+        g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
+        g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
+        const uint32_t adc_khz = bsp_pwm_adc_clock_khz();
+        (void)snprintf(reply, sizeof(reply),
+            "OK PWMCFG pwm_hz=%lu act_hz=%lu dt_ns=%u dt_act_ns=%u top=%lu adc_mhz=%lu.%u\r\n",
+            (unsigned long)BSP_PWM_REQ_HZ, (unsigned long)BSP_PWM_HZ,
+            (unsigned)BSP_DEADTIME_NS, (unsigned)BSP_DEADTIME_ACT_NS,
+            (unsigned long)BSP_PWM_TOP, (unsigned long)(adc_khz / 1000U), (unsigned)((adc_khz % 1000U) / 100U));
+        (void)bsp_uart_puts(reply);
+    } else if (strncmp(s, "DEADTIME ", 9U) == 0) {
+        if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_DEADTIME\r\n"); return; }
+        const uint32_t dt = (uint32_t)strtoul(skip_ws(s + 9), NULL, 10);
+        if ((dt < BSP_DEADTIME_MIN_NS) || (dt > BSP_DEADTIME_MAX_NS)) {
+            (void)snprintf(reply, sizeof(reply), "ERR DEADTIME <%u..%u ns>\r\n",
+                (unsigned)BSP_DEADTIME_MIN_NS, (unsigned)BSP_DEADTIME_MAX_NS);
+            (void)bsp_uart_puts(reply);
+            return;
+        }
+        if (!bsp_pwm_reconfigure(BSP_PWM_REQ_HZ, (uint16_t)dt)) {
+            (void)bsp_uart_puts("ERR DEADTIME_RECONFIG_FAIL\r\n");
+            return;
+        }
+        bsp_delay_ms(2U);
+        g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
+        g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
+        const uint32_t adc_khz = bsp_pwm_adc_clock_khz();
+        (void)snprintf(reply, sizeof(reply),
+            "OK PWMCFG pwm_hz=%lu act_hz=%lu dt_ns=%u dt_act_ns=%u top=%lu adc_mhz=%lu.%u\r\n",
+            (unsigned long)BSP_PWM_REQ_HZ, (unsigned long)BSP_PWM_HZ,
+            (unsigned)BSP_DEADTIME_NS, (unsigned)BSP_DEADTIME_ACT_NS,
+            (unsigned long)BSP_PWM_TOP, (unsigned long)(adc_khz / 1000U), (unsigned)((adc_khz % 1000U) / 100U));
         (void)bsp_uart_puts(reply);
     } else if (strcmp(s, "SAVE") == 0) {
         if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_SAVE\r\n"); return; }
         can_proto_cfg_t ccfg;
         proto_can_get_cfg(&ccfg);
+        const flash_board_cfg_t bcfg = {
+            .pwm_hz      = (uint16_t)BSP_PWM_REQ_HZ,
+            .deadtime_ns = (uint16_t)BSP_DEADTIME_NS
+        };
         uint32_t err = 0U;
         bsp_pwm_adc_suspend_for_nvm();
-        const bool ok = flash_store_save(&g_drv[0].foc, &g_drv[1].foc, &ccfg, &err);
+        const bool ok = flash_store_save(&g_drv[0].foc, &g_drv[1].foc, &ccfg, &bcfg, &err);
         bsp_pwm_adc_resume_after_nvm();
         bsp_delay_ms(2U);
         g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
@@ -1606,10 +1693,15 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         if (any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_BEFORE_LOAD\r\n"); return; }
         can_proto_cfg_t ccfg;
         proto_can_get_cfg(&ccfg);
-        /* Suspend 20 kHz ADC ISR during Bank 1 Flash read so FMC read wait-states never stall FOC */
+        flash_board_cfg_t bcfg = { (uint16_t)BSP_PWM_DEFAULT_HZ, (uint16_t)BSP_DEADTIME_DEFAULT_NS };
+        /* Suspend ADC ISR during Bank 1 Flash read so FMC read wait-states never stall FOC */
         bsp_pwm_adc_suspend_for_nvm();
-        const bool ok = flash_store_load(&g_drv[0].foc, &g_board.ax[0], &g_drv[1].foc, &g_board.ax[1], &ccfg);
-        bsp_pwm_adc_resume_after_nvm();
+        const bool ok = flash_store_load(&g_drv[0].foc, &g_board.ax[0], &g_drv[1].foc, &g_board.ax[1], &ccfg, &bcfg);
+        if (ok && ((bcfg.pwm_hz != BSP_PWM_REQ_HZ) || (bcfg.deadtime_ns != BSP_DEADTIME_NS))) {
+            (void)bsp_pwm_reconfigure(bcfg.pwm_hz, bcfg.deadtime_ns);
+        } else {
+            bsp_pwm_adc_resume_after_nvm();
+        }
         bsp_delay_ms(2U);
         g_drv[0].prev_samples = g_board.ax[0].samples - 1U;
         g_drv[1].prev_samples = g_board.ax[1].samples - 1U;
@@ -1945,10 +2037,11 @@ int main(void)
 
     can_proto_cfg_t can_cfg;
     proto_can_set_defaults(&can_cfg);
+    flash_board_cfg_t board_cfg = { (uint16_t)BSP_PWM_DEFAULT_HZ, (uint16_t)BSP_DEADTIME_DEFAULT_NS };
 
     g_flash_loaded = flash_store_load(&g_drv[0].foc, &g_board.ax[0],
                                       &g_drv[1].foc, &g_board.ax[1],
-                                      &can_cfg);
+                                      &can_cfg, &board_cfg);
 
     uint32_t reset_flags = 0U;
     if (!bsp_board_clock_and_timers_init(&reset_flags)) {
@@ -1957,7 +2050,7 @@ int main(void)
     }
     g_board.reset_flags = reset_flags;
 
-    bsp_pwm_adc_init(on_adc_axis_20k);
+    bsp_pwm_adc_init(on_adc_axis_20k, board_cfg.pwm_hz, board_cfg.deadtime_ns);
     bsp_uart_init(BSP_UART_DEFAULT_BAUD);
     enc_as5600_init();
 

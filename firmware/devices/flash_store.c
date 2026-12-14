@@ -89,7 +89,8 @@ typedef struct {
     uint32_t         size;
     uint32_t         save_count;
     uint32_t         crc32;
-    uint32_t         pad;
+    uint16_t         pwm_hz;       /* 0 = legacy default (BSP_PWM_DEFAULT_HZ) */
+    uint16_t         deadtime_ns;  /* 0 = legacy default (BSP_DEADTIME_DEFAULT_NS) */
     flash_axis_rec_t ax[2];
     can_proto_cfg_t  can;
 } flash_blob_t;
@@ -330,8 +331,12 @@ static void apply_cog_record(const flash_cog_axis_t *c, foc_axis_t *ax, volatile
 
 bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
                       foc_axis_t *ax1, volatile axis_telem_t *t1,
-                      can_proto_cfg_t *can_cfg)
+                      can_proto_cfg_t *can_cfg, flash_board_cfg_t *board_cfg)
 {
+    if (board_cfg != NULL) {
+        board_cfg->pwm_hz      = (uint16_t)BSP_PWM_DEFAULT_HZ;
+        board_cfg->deadtime_ns = (uint16_t)BSP_DEADTIME_DEFAULT_NS;
+    }
     refresh_cached_info();
     const flash_blob_t    *fb  = (const flash_blob_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v2_t *fb2 = (const flash_blob_v2_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
@@ -344,6 +349,14 @@ bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
         apply_axis_record(&fb->ax[1], ax1, t1);
         if (can_cfg != NULL) {
             *can_cfg = fb->can;
+        }
+        if (board_cfg != NULL) {
+            if ((fb->pwm_hz >= BSP_PWM_MIN_HZ) && (fb->pwm_hz <= BSP_PWM_MAX_HZ)) {
+                board_cfg->pwm_hz = fb->pwm_hz;
+            }
+            if ((fb->deadtime_ns >= BSP_DEADTIME_MIN_NS) && (fb->deadtime_ns <= BSP_DEADTIME_MAX_NS)) {
+                board_cfg->deadtime_ns = fb->deadtime_ns;
+            }
         }
     } else {
         /* Seamless migration from Phase 3 ("CMF2") Bank 1 Page 0 */
@@ -408,14 +421,17 @@ static void capture_cog(const foc_axis_t *ax, flash_cog_axis_t *c)
 }
 
 bool flash_store_save(const foc_axis_t *ax0, const foc_axis_t *ax1,
-                      const can_proto_cfg_t *can_cfg, uint32_t *err_out)
+                      const can_proto_cfg_t *can_cfg, const flash_board_cfg_t *board_cfg,
+                      uint32_t *err_out)
 {
     memset(&g_stage, 0, sizeof(g_stage));
-    g_stage.blob.magic      = FLASH_STORE_MAGIC;
-    g_stage.blob.proto_ver  = CMFOC_PROTO_VER_U16;
-    g_stage.blob.hw_rev     = (uint16_t)CMFOC_HW_REV_CODE;
-    g_stage.blob.size       = sizeof(flash_blob_t);
-    g_stage.blob.save_count = ++g_save_count;
+    g_stage.blob.magic       = FLASH_STORE_MAGIC;
+    g_stage.blob.proto_ver   = CMFOC_PROTO_VER_U16;
+    g_stage.blob.hw_rev      = (uint16_t)CMFOC_HW_REV_CODE;
+    g_stage.blob.size        = sizeof(flash_blob_t);
+    g_stage.blob.save_count  = ++g_save_count;
+    g_stage.blob.pwm_hz      = (board_cfg != NULL) ? board_cfg->pwm_hz      : (uint16_t)BSP_PWM_DEFAULT_HZ;
+    g_stage.blob.deadtime_ns = (board_cfg != NULL) ? board_cfg->deadtime_ns : (uint16_t)BSP_DEADTIME_DEFAULT_NS;
     capture_axis(ax0, &g_stage.blob.ax[0]);
     capture_axis(ax1, &g_stage.blob.ax[1]);
     if (can_cfg != NULL) {

@@ -61,7 +61,7 @@ $hwMacro = if ($Target -like 'CMFOC31_*') { '-DCMFOC_HW_REV_31' } else { '-DCMFO
 $arch    = @('-mcpu=cortex-m33', '-mthumb', '-mfpu=fpv5-sp-d16', '-mfloat-abi=hard')
 $common  = $arch + @(
     $optFlag, '-g3', '-ffunction-sections', '-fdata-sections', '-fno-math-errno',
-    '-DGD32F527', '-DHXTAL_VALUE=8000000U', '-DCMFOC3_CLOCK_120M', $hwMacro
+    '-DGD32F527', '-DHXTAL_VALUE=8000000U', '-DCMFOC3_CLOCK_200M', $hwMacro
 )
 if ($Target -like '*Debug*') { $common += '-DDEBUG' }
 foreach ($inc in $incDirs) {

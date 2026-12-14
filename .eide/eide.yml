@@ -25,7 +25,7 @@ targets:
       defineList:
         - GD32F527
         - HXTAL_VALUE=8000000U
-        - CMFOC3_CLOCK_120M
+        - CMFOC3_CLOCK_200M
         - CMFOC_HW_REV_30
       incList:
         - firmware/app
@@ -101,7 +101,7 @@ targets:
       defineList:
         - GD32F527
         - HXTAL_VALUE=8000000U
-        - CMFOC3_CLOCK_120M
+        - CMFOC3_CLOCK_200M
         - CMFOC_HW_REV_30
         - DEBUG
       incList:
@@ -178,7 +178,7 @@ targets:
       defineList:
         - GD32F527
         - HXTAL_VALUE=8000000U
-        - CMFOC3_CLOCK_120M
+        - CMFOC3_CLOCK_200M
         - CMFOC_HW_REV_31
       incList:
         - firmware/app
@@ -254,7 +254,7 @@ targets:
       defineList:
         - GD32F527
         - HXTAL_VALUE=8000000U
-        - CMFOC3_CLOCK_120M
+        - CMFOC3_CLOCK_200M
         - CMFOC_HW_REV_31
         - DEBUG
       incList:

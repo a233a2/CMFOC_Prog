@@ -21,13 +21,18 @@ static bool     g_loopback  = false;
 
 bool bsp_can_init(uint32_t baud_kbps, bool loopback)
 {
-    /* APB1 = 30 MHz -> 10 TQ/bit (1 SYNC + 7 BS1 + 2 BS2, 80% sample point) */
-    uint16_t psc = 3U;
-    if (baud_kbps == 1000U)     { psc = 3U;  }
-    else if (baud_kbps == 500U) { psc = 6U;  }
-    else if (baud_kbps == 250U) { psc = 12U; }
-    else if (baud_kbps == 125U) { psc = 24U; }
-    else                        { return false; }
+    /* Dynamic APB1 prescaler -> exact 10 TQ/bit (1 SYNC + 7 BS1 + 2 BS2, 80% sample point).
+     * APB1=50 MHz (200M): psc = 5/10/20/40; APB1=30 MHz (120M): psc = 3/6/12/24. */
+    if ((baud_kbps != 1000U) && (baud_kbps != 500U) &&
+        (baud_kbps != 250U)  && (baud_kbps != 125U)) {
+        return false;
+    }
+    const uint32_t apb1_hz = rcu_clock_freq_get(CK_APB1);
+    const uint32_t denom   = baud_kbps * 1000U * 10U;
+    if ((denom == 0U) || ((apb1_hz % denom) != 0U)) {
+        return false;
+    }
+    const uint16_t psc = (uint16_t)(apb1_hz / denom);
 
     NVIC_DisableIRQ(CAN0_RX0_IRQn);
 

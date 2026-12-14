@@ -1,7 +1,7 @@
 # CMFOC_Prog1.0 UART Hybrid Protocol Specification (v1.0)
 
 - **Release:** `CMFOC_Prog1.0` (`PROTO_VER = 0x10`, string `"1.0"`)
-- **Physical Layer:** `USART2` (`PC10` TX / `PC11` RX, 3.3 V TTL), **1,500,000 bps** (8N1, no flow control; exact integer divider `20` @ 30 MHz APB1 = 0.00% error).
+- **Physical Layer:** `USART2` (`PC10` TX / `PC11` RX, 3.3 V TTL), **1,500,000 bps** (8N1, no flow control; crystal-locked on 8 MHz HXTAL @ 200 MHz core / 50 MHz APB1, +1.01% exact).
 - **Framing:** Printable ASCII commands/replies (`0x09, 0x0A, 0x0D, 0x20..0x7E`) cleanly interleaved with `0xAA 0xBB` non-ASCII binary telemetry frames.
 
 ---
@@ -56,6 +56,7 @@ All commands end with `\r\n` or `\n` and are case-insensitive. Axis selector `<m
 | **Motor/Sensor** | `MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb>`, `SENSOR <m> <AS5600\|SPI\|ABZ\|SENSORLESS>` |
 | **Tuning** | `TUNE <m> CUR <bw_hz>`, `TUNE <m> CURPI <kp> <ki>`, `TUNE <m> SPD <kp> <ki> [accel]`, `TUNE <m> POS <kp> <kd> [vmax]`, `TUNE <m> OBS <pll> <lpf> [lag_us]`, `TUNE <m> FF <0\|1>` |
 | **Limits/NVM** | `LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm]`, `MAXRPM <m> <0\|60..60000>` (`0` = unlimited), `DEFAULTS [m]`, `CAL <m>`, `SAVE`, `LOAD`, `ERASE` |
+| **PWM/Deadtime** | `PWMCFG [SHOW]`, `PWMCFG <10000..30000> [100..1500]` (runtime 10–30 kHz carrier & 100–1500 ns 4-segment hardware deadtime; requires stopped bridges, persists via `SAVE`), `DEADTIME <100..1500>` |
 | **Anti-Cogging** | `COGCAL <1\|2>` (256-bin bidirectional ILC; repeat for iterative refinement), `COGCLEAR [m]`, `COGGAIN <m> <0..1.5>`, `COGDUMP <1\|2>` |
 | **Friction/Deadtime** | `FRICCAL <1\|2>`, `FRIC <m> <ON\|OFF>`, `FRICSET <m> <ic_mA> <bv_uA_rpm> [vtrans]`, `FRICDATA <1\|2>`, `DTCAL <1\|2>`, `DT <m> <ON\|OFF>`, `DTSET <m> <ns> [blend_mA]` |
 | **Auto Motor ID** | `MOTORID <1\|2> [I_test_A] [FULL\|STATIC]` (stages Rs+dt, Ls, PP+dir+zero, Flux+KV+Kt & recommended IMC/SMO without overwriting active config), `MOTORID SHOW <1\|2>`, `MOTORID APPLY <1\|2> [mask]` (`bit0=MODEL, bit1=DT, bit2=ALIGN, bit3=TUNING`) |

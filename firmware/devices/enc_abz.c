@@ -21,12 +21,12 @@ static void init_quad_timer(uint32_t timer_periph)
     };
     timer_init(timer_periph, &tb);
 
-    /* Configure input capture digital filter (fDTS/4, N=6) on CH0 & CH1 for EMI immunity */
+    /* Configure input capture digital filter for EMI immunity (~0.32 us @ 100 MHz, 0.40 us @ 60 MHz) */
     timer_ic_parameter_struct ic = {
         .icpolarity  = TIMER_IC_POLARITY_RISING,
         .icselection = TIMER_IC_SELECTION_DIRECTTI,
         .icprescaler = TIMER_IC_PSC_DIV1,
-        .icfilter    = 6U
+        .icfilter    = (BSP_APB1_HZ >= 45000000U) ? 7U : 6U
     };
     timer_input_capture_config(timer_periph, TIMER_CH_0, &ic);
     timer_input_capture_config(timer_periph, TIMER_CH_1, &ic);

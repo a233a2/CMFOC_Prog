@@ -23,12 +23,18 @@ typedef struct {
     uint32_t save_count;
 } flash_store_info_t;
 
+typedef struct {
+    uint16_t pwm_hz;
+    uint16_t deadtime_ns;
+} flash_board_cfg_t;
+
 bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
                       foc_axis_t *ax1, volatile axis_telem_t *t1,
-                      can_proto_cfg_t *can_cfg);
+                      can_proto_cfg_t *can_cfg, flash_board_cfg_t *board_cfg);
 
 bool flash_store_save(const foc_axis_t *ax0, const foc_axis_t *ax1,
-                      const can_proto_cfg_t *can_cfg, uint32_t *err_out);
+                      const can_proto_cfg_t *can_cfg, const flash_board_cfg_t *board_cfg,
+                      uint32_t *err_out);
 
 bool flash_store_erase(uint32_t *err_out);
 

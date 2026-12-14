@@ -16,10 +16,13 @@ typedef struct {
 
 typedef void (*bsp_adc_axis_cb_t)(unsigned axis_idx, const bsp_adc_sample_t *sample);
 
-void     bsp_pwm_adc_init(bsp_adc_axis_cb_t cb);
+void     bsp_pwm_adc_init(bsp_adc_axis_cb_t cb, uint32_t pwm_hz, uint16_t deadtime_ns);
+bool     bsp_pwm_reconfigure(uint32_t pwm_hz, uint16_t deadtime_ns);
 void     bsp_pwm_start_interleaved(void);
 void     bsp_pwm_adc_suspend_for_nvm(void);
 void     bsp_pwm_adc_resume_after_nvm(void);
+uint32_t bsp_pwm_adc_clock_khz(void);
+void     bsp_pwm_encode_deadtime(uint16_t req_ns, uint8_t *dtg_out, uint16_t *actual_ns_out);
 
 void     bsp_bridge_enable(unsigned axis_idx);
 void     bsp_bridge_disable(unsigned axis_idx);
