@@ -79,7 +79,7 @@ class TuningTab(QWidget):
         bar.addWidget(self._lbl_hard)
         outer.addLayout(bar)
 
-        # Scrollable 2x2 grid of clean cards
+        # Scrollable cleanly grouped card grid (7 single-responsibility cards)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         content = QWidget()
@@ -90,8 +90,9 @@ class TuningTab(QWidget):
         grid.addWidget(self._build_motor_card(), 0, 0)
         grid.addWidget(self._build_current_card(), 0, 1)
         grid.addWidget(self._build_speed_pos_card(), 1, 0)
-        grid.addWidget(self._build_observer_limit_card(), 1, 1)
-        grid.addWidget(self._build_smo_abz_card(), 2, 0, 1, 2)
+        grid.addWidget(self._build_safety_limit_card(), 1, 1)
+        grid.addWidget(self._build_encoder_observer_card(), 2, 0)
+        grid.addWidget(self._build_smo_card(), 2, 1)
         grid.addWidget(self._build_pwm_hw_card(), 3, 0, 1, 2)
         grid.setRowStretch(4, 1)
 
@@ -117,7 +118,10 @@ class TuningTab(QWidget):
         return f, v
 
     def _build_motor_card(self) -> QFrame:
-        f, lay = self._card("电机模型与反馈源配置", "支持按轴配置电机参数与有感/无感传感器类型（需停机修改）")
+        f, lay = self._card(
+            "1. 电机模型与编码器反馈源",
+            "配置电机本体参数、反馈源类型及 ABZ 编码器线数（切换反馈源需停机）",
+        )
         g = QGridLayout()
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(8)
@@ -127,6 +131,14 @@ class TuningTab(QWidget):
         self._cmb_sensor.addItem("无感 SMO 滑模观测器 + PLL (双向自启动)", "SENSORLESS")
         self._cmb_sensor.addItem("SPI0 14-bit 磁编码器 (MT6701 / AS5048A)", "SPI")
         self._cmb_sensor.addItem("ABZ 32-bit 硬件伺服编码器 (CMFOC 3.1)", "ABZ")
+        self._cmb_sensor.currentIndexChanged.connect(self._update_sensor_hints)
+
+        self._spn_abz_cpr = QSpinBox()
+        self._spn_abz_cpr.setRange(64, 65536)
+        self._spn_abz_cpr.setSingleStep(1000)
+        self._spn_abz_cpr.setSuffix(" CPR")
+        self._spn_abz_cpr.setValue(4000)
+        self._spn_abz_cpr.setToolTip("4 倍频计数（如 2500 线伺服编码器填 10000 CPR），仅 ABZ 模式生效")
 
         self._spn_pp = QSpinBox()
         self._spn_pp.setRange(1, 64)
@@ -150,16 +162,19 @@ class TuningTab(QWidget):
         self._spn_flux.setSuffix(" mWb")
         self._spn_flux.setValue(5.50)
 
+        self._lbl_abz_cpr = QLabel("ABZ 4× 计数:")
         g.addWidget(QLabel("反馈源:"), 0, 0)
         g.addWidget(self._cmb_sensor, 0, 1, 1, 3)
-        g.addWidget(QLabel("极对数 PP:"), 1, 0)
-        g.addWidget(self._spn_pp, 1, 1)
-        g.addWidget(QLabel("相电阻 Rs:"), 1, 2)
-        g.addWidget(self._spn_rs, 1, 3)
-        g.addWidget(QLabel("相电感 Ls:"), 2, 0)
-        g.addWidget(self._spn_ls, 2, 1)
-        g.addWidget(QLabel("磁链 Flux:"), 2, 2)
-        g.addWidget(self._spn_flux, 2, 3)
+        g.addWidget(self._lbl_abz_cpr, 1, 0)
+        g.addWidget(self._spn_abz_cpr, 1, 1)
+        g.addWidget(QLabel("极对数 PP:"), 1, 2)
+        g.addWidget(self._spn_pp, 1, 3)
+        g.addWidget(QLabel("相电阻 Rs:"), 2, 0)
+        g.addWidget(self._spn_rs, 2, 1)
+        g.addWidget(QLabel("相电感 Ls:"), 2, 2)
+        g.addWidget(self._spn_ls, 2, 3)
+        g.addWidget(QLabel("磁链 Flux:"), 3, 0)
+        g.addWidget(self._spn_flux, 3, 1)
         lay.addLayout(g)
 
         row = QHBoxLayout()
@@ -167,19 +182,29 @@ class TuningTab(QWidget):
         btn_motor.clicked.connect(self._apply_motor)
         btn_sensor = QPushButton("切换反馈源")
         btn_sensor.clicked.connect(self._apply_sensor)
+        self._btn_abz = QPushButton("应用 ABZ CPR")
+        self._btn_abz.clicked.connect(self._apply_abz)
         btn_autoid = QPushButton("🔍 自动辨识电机")
         btn_autoid.setObjectName("PrimaryBtn")
         btn_autoid.setToolTip("一键全自动/静止辨识陌生电机的 Rs、Ls、极对数 PP、磁链 Flux 与推荐控制参数")
         btn_autoid.clicked.connect(self._open_motor_id_wizard)
         row.addWidget(btn_motor)
         row.addWidget(btn_sensor)
+        row.addWidget(self._btn_abz)
         row.addWidget(btn_autoid)
         row.addStretch(1)
         lay.addLayout(row)
+        self._update_sensor_hints()
         return f
 
+    def _update_sensor_hints(self) -> None:
+        is_abz = (self._cmb_sensor.currentData() == "ABZ")
+        self._lbl_abz_cpr.setStyleSheet("color: #22D3EE; font-weight: 700;" if is_abz else "")
+        self._spn_abz_cpr.setEnabled(is_abz)
+        self._btn_abz.setEnabled(is_abz)
+
     def _build_current_card(self) -> QFrame:
-        f, lay = self._card("20 kHz dq 电流环整定", "支持 IMC 按带宽自动整定或显式 Kp/Ki 手动整定")
+        f, lay = self._card("2. dq 电流环整定", "支持 IMC 按带宽自动整定或显式 Kp/Ki 手动整定（自动适配当前 PWM 频率）")
         g = QGridLayout()
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(8)
@@ -229,7 +254,7 @@ class TuningTab(QWidget):
         return f
 
     def _build_speed_pos_card(self) -> QFrame:
-        f, lay = self._card("2 kHz 速度环 PI 与 位置环 PD", "支持速度斜坡限制、位置误差比例与实测速度阻尼 D 项")
+        f, lay = self._card("3. 2 kHz 速度环 PI 与位置环 PD", "支持速度斜坡限制、位置误差比例与实测速度阻尼 D 项")
         g = QGridLayout()
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(8)
@@ -294,8 +319,78 @@ class TuningTab(QWidget):
         lay.addLayout(row)
         return f
 
-    def _build_observer_limit_card(self) -> QFrame:
-        f, lay = self._card("观测器与安全限幅", "α-β Luenberger 观测器带宽、延时补偿与软件电流/电压/过流边界")
+    def _build_safety_limit_card(self) -> QFrame:
+        f, lay = self._card(
+            "4. 安全保护与运行限幅",
+            "软件电流/电压矢量边界、过流保护 OCP、软限速与 ALIGN 校准电流",
+        )
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_ilim = QDoubleSpinBox()
+        self._spn_ilim.setRange(0.05, 2.00)
+        self._spn_ilim.setDecimals(2)
+        self._spn_ilim.setSingleStep(0.05)
+        self._spn_ilim.setSuffix(" A")
+        self._spn_ilim.setValue(0.50)
+
+        self._spn_vlim = QDoubleSpinBox()
+        self._spn_vlim.setRange(1.0, 12.0)
+        self._spn_vlim.setDecimals(1)
+        self._spn_vlim.setSuffix(" V")
+        self._spn_vlim.setValue(10.0)
+
+        self._spn_ocp = QSpinBox()
+        self._spn_ocp.setRange(300, 3500)
+        self._spn_ocp.setSingleStep(100)
+        self._spn_ocp.setSuffix(" mA")
+        self._spn_ocp.setValue(1500)
+
+        self._spn_maxrpm = QSpinBox()
+        self._spn_maxrpm.setRange(0, 60000)
+        self._spn_maxrpm.setSingleStep(100)
+        self._spn_maxrpm.setSuffix(" RPM")
+        self._spn_maxrpm.setSpecialValueText("不限速 (0)")
+        self._spn_maxrpm.setValue(0)
+        self._spn_maxrpm.setToolTip(
+            "0 = 不限速（关闭软件转速限幅与超速保护，仅由母线电压/Vlim 决定极速）；"
+            "填入 60..60000 可开启软限速"
+        )
+
+        self._spn_cala = QDoubleSpinBox()
+        self._spn_cala.setRange(0.15, 0.80)
+        self._spn_cala.setDecimals(2)
+        self._spn_cala.setSingleStep(0.05)
+        self._spn_cala.setSuffix(" A")
+        self._spn_cala.setValue(0.35)
+
+        g.addWidget(QLabel("运行 Iq 限幅:"), 0, 0)
+        g.addWidget(self._spn_ilim, 0, 1)
+        g.addWidget(QLabel("电压矢量限幅:"), 0, 2)
+        g.addWidget(self._spn_vlim, 0, 3)
+        g.addWidget(QLabel("过流保护 OCP:"), 1, 0)
+        g.addWidget(self._spn_ocp, 1, 1)
+        g.addWidget(QLabel("最大转速 (0=不限):"), 1, 2)
+        g.addWidget(self._spn_maxrpm, 1, 3)
+        g.addWidget(QLabel("ALIGN 校准电流:"), 2, 0)
+        g.addWidget(self._spn_cala, 2, 1)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_l = QPushButton("应用安全限幅")
+        btn_l.setObjectName("PrimaryBtn")
+        btn_l.clicked.connect(self._apply_limits)
+        row.addWidget(btn_l)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
+    def _build_encoder_observer_card(self) -> QFrame:
+        f, lay = self._card(
+            "5. 有感编码器观测器（Luenberger PLL）",
+            "仅在有感编码器模式（AS5600 / SPI / ABZ）下生效：角度锁相带宽、速度滤波与采样延时补偿",
+        )
         g = QGridLayout()
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(8)
@@ -318,76 +413,26 @@ class TuningTab(QWidget):
         self._spn_lag.setSuffix(" µs")
         self._spn_lag.setValue(250.0)
 
-        self._spn_maxrpm = QSpinBox()
-        self._spn_maxrpm.setRange(0, 60000)
-        self._spn_maxrpm.setSingleStep(100)
-        self._spn_maxrpm.setSuffix(" RPM")
-        self._spn_maxrpm.setSpecialValueText("不限速 (0)")
-        self._spn_maxrpm.setValue(0)
-        self._spn_maxrpm.setToolTip(
-            "0 = 不限速（关闭软件转速限幅与超速保护，仅由母线电压/Vlim 决定极速）；"
-            "填入 60..60000 可开启软限速"
-        )
-
-        self._spn_ilim = QDoubleSpinBox()
-        self._spn_ilim.setRange(0.05, 2.00)
-        self._spn_ilim.setDecimals(2)
-        self._spn_ilim.setSingleStep(0.05)
-        self._spn_ilim.setSuffix(" A")
-        self._spn_ilim.setValue(0.50)
-
-        self._spn_vlim = QDoubleSpinBox()
-        self._spn_vlim.setRange(1.0, 12.0)
-        self._spn_vlim.setDecimals(1)
-        self._spn_vlim.setSuffix(" V")
-        self._spn_vlim.setValue(10.0)
-
-        self._spn_ocp = QSpinBox()
-        self._spn_ocp.setRange(300, 3500)
-        self._spn_ocp.setSingleStep(100)
-        self._spn_ocp.setSuffix(" mA")
-        self._spn_ocp.setValue(1500)
-
-        self._spn_cala = QDoubleSpinBox()
-        self._spn_cala.setRange(0.15, 0.80)
-        self._spn_cala.setDecimals(2)
-        self._spn_cala.setSingleStep(0.05)
-        self._spn_cala.setSuffix(" A")
-        self._spn_cala.setValue(0.35)
-
-        g.addWidget(QLabel("观测器 PLL:"), 0, 0)
+        g.addWidget(QLabel("观测器 PLL 带宽:"), 0, 0)
         g.addWidget(self._spn_pllbw, 0, 1)
-        g.addWidget(QLabel("速度 LPF:"), 0, 2)
+        g.addWidget(QLabel("速度 LPF 滤波:"), 0, 2)
         g.addWidget(self._spn_lpf, 0, 3)
         g.addWidget(QLabel("采样延时补偿:"), 1, 0)
         g.addWidget(self._spn_lag, 1, 1)
-        g.addWidget(QLabel("最大转速 (0=不限):"), 1, 2)
-        g.addWidget(self._spn_maxrpm, 1, 3)
-        g.addWidget(QLabel("运行 Iq 限幅:"), 2, 0)
-        g.addWidget(self._spn_ilim, 2, 1)
-        g.addWidget(QLabel("电压矢量限幅:"), 2, 2)
-        g.addWidget(self._spn_vlim, 2, 3)
-        g.addWidget(QLabel("过流保护 OCP:"), 3, 0)
-        g.addWidget(self._spn_ocp, 3, 1)
-        g.addWidget(QLabel("ALIGN 校准电流:"), 3, 2)
-        g.addWidget(self._spn_cala, 3, 3)
         lay.addLayout(g)
 
         row = QHBoxLayout()
-        btn_o = QPushButton("应用观测器")
+        btn_o = QPushButton("应用有感观测器")
         btn_o.clicked.connect(self._apply_obs)
-        btn_l = QPushButton("应用安全限幅")
-        btn_l.clicked.connect(self._apply_limits)
         row.addWidget(btn_o)
-        row.addWidget(btn_l)
         row.addStretch(1)
         lay.addLayout(row)
         return f
 
-    def _build_smo_abz_card(self) -> QFrame:
+    def _build_smo_card(self) -> QFrame:
         f, lay = self._card(
-            "无感 SMO 滑模观测器 & CMFOC 3.1 伺服 ABZ 配置",
-            "无感模式支持 SPEED / TORQUE 双向自动过零换向（需停机切换反馈源）；ABZ 支持 32-bit 硬件 4 倍频计数（如 Kinco 2500 线设 10000 CPR）",
+            "6. 无感 SMO 滑模观测器",
+            "仅在无感 SMO 模式下生效：支持 SPEED / TORQUE 双向自动过零换向与 I/f 切入配置",
         )
         g = QGridLayout()
         g.setHorizontalSpacing(10)
@@ -421,39 +466,28 @@ class TuningTab(QWidget):
         self._spn_smo_pll.setSuffix(" Hz")
         self._spn_smo_pll.setValue(22.0)
 
-        self._spn_abz_cpr = QSpinBox()
-        self._spn_abz_cpr.setRange(64, 65536)
-        self._spn_abz_cpr.setSingleStep(1000)
-        self._spn_abz_cpr.setSuffix(" CPR")
-        self._spn_abz_cpr.setValue(4000)
-
         g.addWidget(QLabel("SMO 滑模增益:"), 0, 0)
         g.addWidget(self._spn_smo_g, 0, 1)
         g.addWidget(QLabel("SMO 启动电流:"), 0, 2)
         g.addWidget(self._spn_smo_i, 0, 3)
-        g.addWidget(QLabel("SMO 切入转速:"), 0, 4)
-        g.addWidget(self._spn_smo_rpm, 0, 5)
-        g.addWidget(QLabel("SMO 锁相带宽:"), 1, 0)
-        g.addWidget(self._spn_smo_pll, 1, 1)
-        g.addWidget(QLabel("ABZ 4× 计数 (CPR):"), 1, 2)
-        g.addWidget(self._spn_abz_cpr, 1, 3)
+        g.addWidget(QLabel("SMO 切入转速:"), 1, 0)
+        g.addWidget(self._spn_smo_rpm, 1, 1)
+        g.addWidget(QLabel("SMO 锁相带宽:"), 1, 2)
+        g.addWidget(self._spn_smo_pll, 1, 3)
         lay.addLayout(g)
 
         row = QHBoxLayout()
         btn_smo = QPushButton("应用 SMO 参数")
         btn_smo.setObjectName("PrimaryBtn")
         btn_smo.clicked.connect(self._apply_smo)
-        btn_abz = QPushButton("应用 ABZ CPR")
-        btn_abz.clicked.connect(self._apply_abz)
         row.addWidget(btn_smo)
-        row.addWidget(btn_abz)
         row.addStretch(1)
         lay.addLayout(row)
         return f
 
     def _build_pwm_hw_card(self) -> QFrame:
         f, lay = self._card(
-            "PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
+            "7. PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
             "双路 180° 错相中心对齐 PWM（10–30 kHz）与硬件互补死区（100–1500 ns，4 段 DTCFG 向上安全取整）；改后点击「保存到 Flash」可掉电记忆",
         )
         g = QGridLayout()

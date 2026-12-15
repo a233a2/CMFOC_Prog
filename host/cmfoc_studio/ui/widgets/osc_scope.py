@@ -26,8 +26,15 @@ from ..theme import M1_BLUE, M1_CYAN, M1_CYAN_DIM, M2_AMBER, M2_AMBER_DIM, M2_OR
 
 pg.setConfigOptions(antialias=False, useOpenGL=False)
 
-# Constant-memory ring buffer: 30,000 samples = 60 s @ 500 Hz (zero memory growth over 24h+ runs!)
-MAX_SAMPLES = 30000
+# Constant-memory ring buffer: 65,536 samples = 65.5 s @ 1000 Hz (zero memory growth over 24h+ runs!)
+MAX_SAMPLES = 65536
+
+PRESET_MIN_SPAN: Dict[str, float] = {
+    "RPM":  20.0,
+    "CUR":  0.20,
+    "POS":  10.0,
+    "VOLT": 1.0,
+}
 
 CHANNEL_DEFS: List[Tuple[str, str, str, Qt.PenStyle]] = [
     # key, label, color, line style
@@ -74,6 +81,7 @@ class OscilloscopeWidget(QFrame):
         self._count = 0
         self._t0: Optional[float] = None
         self._paused = False
+        self._auto_y = True
         self._window_s = 10.0
         self._active_preset = "RPM"
 
@@ -132,8 +140,10 @@ class OscilloscopeWidget(QFrame):
         self._btn_pause.clicked.connect(self._on_pause_toggled)
         bar.addWidget(self._btn_pause)
 
-        self._btn_auto = QPushButton("自动缩放")
-        self._btn_auto.clicked.connect(self._on_auto_scale)
+        self._btn_auto = QPushButton("自动缩放: 开")
+        self._btn_auto.setCheckable(True)
+        self._btn_auto.setChecked(True)
+        self._btn_auto.clicked.connect(self._on_auto_scale_toggled)
         bar.addWidget(self._btn_auto)
 
         self._btn_clear = QPushButton("清屏")
@@ -174,7 +184,9 @@ class OscilloscopeWidget(QFrame):
         self._plot.getAxis("left").setPen(pg.mkPen("#334155"))
         self._plot.getAxis("bottom").setTextPen(pg.mkPen("#94A3B8"))
         self._plot.getAxis("left").setTextPen(pg.mkPen("#94A3B8"))
-        self._plot.setLabel("bottom", "Time", units="s", color="#94A3B8")
+        self._plot.getAxis("bottom").enableAutoSIPrefix(False)
+        self._plot.setLabel("bottom", "Time (s)", color="#94A3B8")
+        self._plot.plotItem.vb.sigRangeChangedManually.connect(self._on_manual_range)
 
         # Crosshair lines
         self._vline = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#475569", style=Qt.PenStyle.DashLine))
@@ -206,7 +218,7 @@ class OscilloscopeWidget(QFrame):
             cb.blockSignals(False)
         self._plot.setLabel("left", _title, units=unit, color="#CBD5E1")
         self._update_curve_visibility()
-        self._plot.enableAutoRange(axis="y", enable=True)
+        self._set_auto_y(True)
 
     def _update_curve_visibility(self) -> None:
         for k, cb in self._ch_checks.items():
@@ -219,8 +231,19 @@ class OscilloscopeWidget(QFrame):
         self._paused = checked
         self._btn_pause.setText("继续" if checked else "暂停")
 
-    def _on_auto_scale(self) -> None:
-        self._plot.enableAutoRange(axis="y", enable=True)
+    def _set_auto_y(self, enabled: bool) -> None:
+        self._auto_y = enabled
+        self._btn_auto.blockSignals(True)
+        self._btn_auto.setChecked(enabled)
+        self._btn_auto.setText("自动缩放: 开" if enabled else "自动缩放: 关")
+        self._btn_auto.blockSignals(False)
+
+    def _on_auto_scale_toggled(self, checked: bool) -> None:
+        self._set_auto_y(checked)
+
+    def _on_manual_range(self, _mask=None) -> None:
+        if self._auto_y:
+            self._set_auto_y(False)
 
     def _on_mouse_moved(self, pos) -> None:
         vb = self._plot.plotItem.vb
@@ -343,21 +366,51 @@ class OscilloscopeWidget(QFrame):
     def _refresh_plot(self) -> None:
         if self._paused or self._count < 2:
             return
-        # Estimate visible sample count (generous 1.2x margin, avoids copying all 30k samples!)
         t_last_idx = (self._head - 1) % MAX_SAMPLES
         t_end = float(self._t_buf[t_last_idx])
         t_start = max(0.0, t_end - self._window_s)
-        # Look back up to ~1200 Hz * window_s samples max
-        est_n = min(self._count, max(256, int(self._window_s * 600) + 128))
+        # Look back up to ~1150 Hz * window_s samples so 1000 Hz telemetry fills 100% of the window
+        est_n = min(self._count, max(512, int(self._window_s * 1150.0) + 256))
         t = self._tail_slice(self._t_buf, est_n)
+        if len(t) > 0 and t[0] > t_start and est_n < self._count:
+            t = self._tail_slice(self._t_buf, self._count)
         lo = int(np.searchsorted(t, t_start))
+        if lo > 0:
+            # Include 1 anchor sample just left of t_start so the trace reaches the exact left border
+            lo -= 1
         t_view = t[lo:]
         n_view = len(t_view)
         if n_view < 2:
             return
+
+        y_min = float("inf")
+        y_max = float("-inf")
         for key, item in self._curves.items():
             if not item.isVisible():
                 continue
             y = self._tail_slice(self._ch_bufs[key], n_view)
             item.setData(t_view, y)
-        self._plot.setXRange(t_start, max(t_start + self._window_s, t_end), padding=0.01)
+            if self._auto_y and len(y) > 0:
+                c_min = float(np.min(y))
+                c_max = float(np.max(y))
+                if c_min < y_min:
+                    y_min = c_min
+                if c_max > y_max:
+                    y_max = c_max
+
+        x_lo = t_start if t_end >= self._window_s else 0.0
+        x_hi = max(x_lo + self._window_s, t_end)
+        self._plot.setXRange(x_lo, x_hi, padding=0.0)
+
+        if self._auto_y and y_min <= y_max:
+            min_span = PRESET_MIN_SPAN.get(self._active_preset, 1.0)
+            span = y_max - y_min
+            if span < min_span:
+                mid = 0.5 * (y_min + y_max)
+                y_lo = mid - 0.5 * min_span
+                y_hi = mid + 0.5 * min_span
+            else:
+                pad = span * 0.12
+                y_lo = y_min - pad
+                y_hi = y_max + pad
+            self._plot.setYRange(y_lo, y_hi, padding=0.0)

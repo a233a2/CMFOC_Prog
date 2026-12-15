@@ -346,6 +346,7 @@ class MainWindow(QMainWindow):
     def _on_telem_batch(self, batch: List[BoardTelemetry]) -> None:
         self.tab_dash.on_telemetry_batch(batch)
         last = batch[-1]
+        self.tab_cal.update_sensor_types(last.axes[0].sensor_type, last.axes[1].sensor_type)
         if (last.host_time - self._last_hud_update) >= 0.15:
             self._last_hud_update = last.host_time
             self._pill_vbus.setText(f"{last.vbus_v:.2f}V")

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...protocol.constants import StepMetrics, analyze_step_response
+from ...protocol.constants import SENSOR_NAMES, StepMetrics, analyze_step_response
 from ..theme import M1_BLUE, M1_CYAN, M2_AMBER, OK_GREEN, TEXT_MAIN
 
 _KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
@@ -66,6 +66,12 @@ class CalibrationTab(QWidget):
         }
         self._cog_has: Dict[int, bool] = {1: False, 2: False}
         self._cog_valid_hw: Dict[int, bool] = {1: False, 2: False}
+        self._cog_gain_hw: Dict[int, float] = {1: 1.0, 2: 1.0}
+        self._cog_saved_gain: Dict[int, float] = {1: 1.0, 2: 1.0}
+        self._fric_en_hw: Dict[int, bool] = {1: False, 2: False}
+        self._dt_en_hw: Dict[int, bool] = {1: False, 2: False}
+        self._sensor_mode: Dict[int, str] = {1: "UNKNOWN", 2: "UNKNOWN"}
+        self._pwm_hz: int = 20000
         self._cog_dump_busy = False
         self._cog_tmp: Dict[int, np.ndarray] = {
             1: np.zeros(256, dtype=np.float64),
@@ -109,7 +115,7 @@ class CalibrationTab(QWidget):
         bar.addWidget(self._lbl_event, 1)
 
         b_comp = QPushButton("↻ 刷新全部补偿状态")
-        b_comp.clicked.connect(lambda: (self._send("STATUS"), self._send("COMP ALL")))
+        b_comp.clicked.connect(lambda: (self._send("STATUS"), self._send("PARAMS ALL"), self._send("COMP ALL")))
         bar.addWidget(b_comp)
 
         b_save = QPushButton("💾 保存全部到 Flash")
@@ -127,13 +133,254 @@ class CalibrationTab(QWidget):
         bar.addWidget(b_erase)
         root.addLayout(bar)
 
+        # Global 3-Compensation Master Switchboard (sensor-aware per axis)
+        root.addWidget(self._build_comp_switchboard())
+
         # Sub-tabs for clean, spacious layout
         self._subtabs = QTabWidget()
         self._subtabs.setDocumentMode(True)
-        self._subtabs.addTab(self._build_align_cog_page(), "🧲 编码器 ALIGN & 抗齿槽 ILC")
-        self._subtabs.addTab(self._build_fric_dt_page(),   "⚙ 摩擦辨识 & 死区电压补偿")
-        self._subtabs.addTab(self._build_step_page(),      "📈 20kHz/1kHz 阶跃带宽分析")
+        self._subtabs.addTab(self._build_align_cog_page(), "🧭 编码器 ALIGN & 抗齿槽（仅限有感）")
+        self._subtabs.addTab(self._build_fric_dt_page(),   "⚙ 摩擦辨识(有感) & 死区补偿(通用)")
+        self._subtabs.addTab(self._build_step_page(),      "📈 阶跃响应与带宽分析")
         root.addWidget(self._subtabs, 1)
+
+        self._refresh_sensor_gating()
+
+    # ------------------------------------------------------------------
+    # Global 3-Compensation Master Switchboard
+    # ------------------------------------------------------------------
+    def _build_comp_switchboard(self) -> QFrame:
+        card = QFrame()
+        card.setProperty("class", "Card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        t = QLabel("三项补偿总控开关（自动识别有感 / 无感反馈源）")
+        t.setProperty("class", "SectionTitle")
+        hdr.addWidget(t)
+        hint = QLabel("抗齿槽 / 摩擦前馈仅需有感编码器；死区电压补偿有感 / 无感通用（无感电机通常可全部关闭或仅按需开死区）")
+        hint.setProperty("class", "Muted")
+        hdr.addSpacing(10)
+        hdr.addWidget(hint, 1)
+        lay.addLayout(hdr)
+
+        self._sw_sensor_lbl: Dict[int, QLabel] = {}
+        self._sw_cog: Dict[int, QPushButton] = {}
+        self._sw_fric: Dict[int, QPushButton] = {}
+        self._sw_dt: Dict[int, QPushButton] = {}
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+        for row, ax in enumerate((1, 2)):
+            accent = M1_CYAN if ax == 1 else M2_AMBER
+            lbl = QLabel(f"M{ax} · 待识别")
+            lbl.setStyleSheet(
+                f"color: {accent}; font-weight: 700; font-family: 'Cascadia Mono', Consolas; "
+                f"min-width: 118px;"
+            )
+            self._sw_sensor_lbl[ax] = lbl
+
+            b_cog = QPushButton("抗齿槽: 关")
+            b_cog.setCheckable(True)
+            b_cog.clicked.connect(lambda checked, a=ax: self._on_toggle_cog(a, checked))
+            self._sw_cog[ax] = b_cog
+
+            b_fric = QPushButton("摩擦前馈: 关")
+            b_fric.setCheckable(True)
+            b_fric.clicked.connect(lambda checked, a=ax: self._on_toggle_fric(a, checked))
+            self._sw_fric[ax] = b_fric
+
+            b_dt = QPushButton("死区补偿: 关")
+            b_dt.setCheckable(True)
+            b_dt.clicked.connect(lambda checked, a=ax: self._on_toggle_dt(a, checked))
+            self._sw_dt[ax] = b_dt
+
+            b_off = QPushButton("一键全关")
+            b_off.setToolTip(f"立即关闭 M{ax} 的抗齿槽、摩擦前馈与死区电压补偿")
+            b_off.clicked.connect(lambda _=False, a=ax: self._disable_all_comp(a))
+
+            grid.addWidget(lbl, row, 0)
+            grid.addWidget(b_cog, row, 1)
+            grid.addWidget(b_fric, row, 2)
+            grid.addWidget(b_dt, row, 3)
+            grid.addWidget(b_off, row, 4)
+
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        grid.setColumnStretch(3, 1)
+        lay.addLayout(grid)
+        return card
+
+    def _style_toggle_btn(self, btn: QPushButton, active: bool, inapplicable: bool = False) -> None:
+        if inapplicable:
+            btn.setStyleSheet(
+                "QPushButton { background-color: #111827; border: 1px dashed #334155; color: #64748B; }"
+            )
+        elif active:
+            btn.setStyleSheet(
+                "QPushButton { background-color: #064E3B; border: 1px solid #10B981; color: #ECFDF5; font-weight: 700; }"
+                "QPushButton:hover { background-color: #065F46; }"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton { background-color: #171F30; border: 1px solid #263147; color: #94A3B8; }"
+                "QPushButton:hover { border-color: #475569; color: #E2E8F0; }"
+            )
+
+    def _on_toggle_cog(self, ax: int, checked: bool) -> None:
+        if checked:
+            gain = self._cog_saved_gain[ax] if self._cog_saved_gain[ax] > 0.05 else 1.0
+            self._send(f"COGGAIN {ax} {gain:.2f}")
+        else:
+            if self._cog_gain_hw[ax] > 0.05:
+                self._cog_saved_gain[ax] = self._cog_gain_hw[ax]
+            self._send(f"COGGAIN {ax} 0.00")
+        self._send("COMP ALL")
+
+    def _on_toggle_fric(self, ax: int, checked: bool) -> None:
+        self._send(f"FRIC {ax} {'ON' if checked else 'OFF'}")
+        self._send("COMP ALL")
+
+    def _on_toggle_dt(self, ax: int, checked: bool) -> None:
+        self._send(f"DT {ax} {'ON' if checked else 'OFF'}")
+        self._send("COMP ALL")
+
+    def _disable_all_comp(self, ax: int) -> None:
+        if self._cog_gain_hw[ax] > 0.05:
+            self._cog_saved_gain[ax] = self._cog_gain_hw[ax]
+        self._send(f"COGGAIN {ax} 0.00")
+        self._send(f"FRIC {ax} OFF")
+        self._send(f"DT {ax} OFF")
+        self._send("COMP ALL")
+
+    def update_sensor_types(self, m1_stype: int, m2_stype: int) -> None:
+        """Called from live telemetry to keep sensor-aware UI gating in sync."""
+        s1 = SENSOR_NAMES.get(m1_stype, "UNKNOWN")
+        s2 = SENSOR_NAMES.get(m2_stype, "UNKNOWN")
+        # Map display tag "SMO" -> canonical "SENSORLESS"
+        m1 = "SENSORLESS" if s1 == "SMO" else s1
+        m2 = "SENSORLESS" if s2 == "SMO" else s2
+        if m1 != self._sensor_mode[1] or m2 != self._sensor_mode[2]:
+            self._sensor_mode[1] = m1
+            self._sensor_mode[2] = m2
+            self._refresh_sensor_gating()
+
+    def _refresh_sensor_gating(self) -> None:
+        mode_labels = {
+            "AS5600":     "AS5600 有感",
+            "SPI":        "SPI 有感",
+            "ABZ":        "ABZ 有感",
+            "SENSORLESS": "无感 SMO",
+            "UNKNOWN":    "待识别",
+        }
+        both_smo = (self._sensor_mode[1] == "SENSORLESS") and (self._sensor_mode[2] == "SENSORLESS")
+        any_abz = (self._sensor_mode[1] == "ABZ") or (self._sensor_mode[2] == "ABZ")
+        any_smo = (self._sensor_mode[1] == "SENSORLESS") or (self._sensor_mode[2] == "SENSORLESS")
+
+        for ax in (1, 2):
+            m = self._sensor_mode[ax]
+            is_smo = (m == "SENSORLESS")
+            self._sw_sensor_lbl[ax].setText(f"M{ax} · {mode_labels.get(m, m)}")
+
+            # 1) Anti-Cogging switch
+            cog_on = self._cog_valid_hw[ax] and (self._cog_gain_hw[ax] > 0.001) and (not is_smo)
+            b_cog = self._sw_cog[ax]
+            b_cog.blockSignals(True)
+            b_cog.setChecked(cog_on)
+            if is_smo:
+                b_cog.setEnabled(False)
+                b_cog.setText("抗齿槽: 无感不适用")
+                b_cog.setToolTip(f"M{ax} 当前为无感 SMO 模式，无机械编码器，不支持 360° 空间齿槽查表补偿")
+                self._style_toggle_btn(b_cog, False, inapplicable=True)
+            elif not self._cog_valid_hw[ax]:
+                b_cog.setEnabled(False)
+                b_cog.setText("抗齿槽: 未标定")
+                b_cog.setToolTip(f"M{ax} 尚未标定抗齿槽 LUT；先在下方「抗齿槽 ILC」标定后可一键开关")
+                self._style_toggle_btn(b_cog, False, inapplicable=True)
+            else:
+                b_cog.setEnabled(True)
+                b_cog.setText(f"抗齿槽: 开 ({self._cog_gain_hw[ax]:.2f})" if cog_on else "抗齿槽: 关")
+                b_cog.setToolTip(f"点击切换 M{ax} 抗齿槽前馈补偿开关")
+                self._style_toggle_btn(b_cog, cog_on)
+            b_cog.blockSignals(False)
+
+            # 2) Friction switch
+            f_on = self._fric_en_hw[ax]
+            b_fric = self._sw_fric[ax]
+            b_fric.blockSignals(True)
+            b_fric.setChecked(f_on)
+            if is_smo and not f_on:
+                b_fric.setEnabled(False)
+                b_fric.setText("摩擦前馈: 无感无需")
+                b_fric.setToolTip(f"M{ax} 为无感 SMO 模式，无需低速摩擦前馈补偿")
+                self._style_toggle_btn(b_fric, False, inapplicable=True)
+            else:
+                b_fric.setEnabled(True)
+                b_fric.setText("摩擦前馈: 开" if f_on else "摩擦前馈: 关")
+                b_fric.setToolTip(
+                    f"M{ax} 为无感模式，建议点击关闭摩擦前馈" if is_smo else f"点击切换 M{ax} 摩擦力前馈开关"
+                )
+                self._style_toggle_btn(b_fric, f_on)
+            b_fric.blockSignals(False)
+
+            # 3) Deadtime switch (universal for sensored & sensorless!)
+            d_on = self._dt_en_hw[ax]
+            b_dt = self._sw_dt[ax]
+            b_dt.blockSignals(True)
+            b_dt.setChecked(d_on)
+            b_dt.setEnabled(True)
+            b_dt.setText("死区补偿: 开" if d_on else "死区补偿: 关")
+            b_dt.setToolTip(f"点击切换 M{ax} 死区电压补偿（有感 / 无感通用；极低阻航模电机可关闭）")
+            self._style_toggle_btn(b_dt, d_on)
+            b_dt.blockSignals(False)
+
+            # Gate encoder-only calibration buttons inside sub-tabs
+            if hasattr(self, "_btn_cal"):
+                self._btn_cal[ax].setEnabled(not is_smo)
+                self._btn_cal[ax].setToolTip(
+                    f"M{ax} 当前为无感 SMO 模式，无需编码器 ALIGN 校准" if is_smo else f"执行 M{ax} 编码器双向极性与电角度零位校准"
+                )
+            if hasattr(self, "_btn_cogcal"):
+                self._btn_cogcal[ax].setEnabled(not is_smo)
+                self._btn_cogcal[ax].setToolTip(
+                    f"M{ax} 为无感 SMO 模式，无机械角度反馈，不支持抗齿槽标定" if is_smo else f"执行 M{ax} 256-bin 双向 ILC 抗齿槽标定/精修"
+                )
+            if hasattr(self, "_btn_friccal"):
+                self._btn_friccal[ax].setEnabled(not is_smo)
+                self._btn_friccal[ax].setToolTip(
+                    f"M{ax} 为无感 SMO 模式，不支持低速摩擦辨识" if is_smo else f"执行 M{ax} 10 点双向摩擦辨识"
+                )
+
+        if hasattr(self, "_btn_cal_all"):
+            self._btn_cal_all.setEnabled(not any_smo)
+            self._btn_cal_all.setToolTip(
+                "存在无感 SMO 轴，请单独校准有感轴" if any_smo else "双路同时执行编码器 ALIGN 校准"
+            )
+
+        if hasattr(self, "_lbl_enc_hint"):
+            if both_smo:
+                self._lbl_enc_hint.setText(
+                    "ℹ 当前 M1 / M2 均为无感 SMO 模式，无需编码器 ALIGN 与抗齿槽标定；如需补偿可前往「死区补偿（通用）」页。"
+                )
+                self._lbl_enc_hint.setStyleSheet("color: #F59E0B; font-size: 12px;")
+            elif any_abz:
+                self._lbl_enc_hint.setText(
+                    "ℹ 检测到 ABZ 增量编码器：每次上电需先执行 ALIGN 校准建立电角度零位；抗齿槽 LUT 仅建议用于有固定机械原点的绝对编码器。"
+                )
+                self._lbl_enc_hint.setStyleSheet("color: #67E8F9; font-size: 12px;")
+            elif any_smo:
+                self._lbl_enc_hint.setText(
+                    "ℹ 检测到部分轴处于无感 SMO 模式，系统已自动禁用无感轴的编码器专属标定按钮，仅保留有感轴可操作。"
+                )
+                self._lbl_enc_hint.setStyleSheet("color: #F59E0B; font-size: 12px;")
+            else:
+                self._lbl_enc_hint.setText(
+                    "ℹ 本页功能适用于有感编码器（AS5600 / SPI / ABZ）；无感 SMO 模式电机无需执行此页操作。"
+                )
+                self._lbl_enc_hint.setStyleSheet("color: #94A3B8; font-size: 12px;")
 
     # ------------------------------------------------------------------
     # Sub-tab 1: ALIGN & 256-bin Anti-Cogging ILC
@@ -143,6 +390,11 @@ class CalibrationTab(QWidget):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(6, 8, 6, 6)
         lay.setSpacing(8)
+
+        # Context applicability hint for sensored vs sensorless
+        self._lbl_enc_hint = QLabel("ℹ 本页功能适用于有感编码器（AS5600 / SPI / ABZ）；无感 SMO 模式电机无需执行此页操作。")
+        self._lbl_enc_hint.setWordWrap(True)
+        lay.addWidget(self._lbl_enc_hint)
 
         # Compact Encoder ALIGN bar
         c1 = QFrame()
@@ -156,16 +408,20 @@ class CalibrationTab(QWidget):
         t1.setProperty("class", "SectionTitle")
         r_top.addWidget(t1)
         r_top.addStretch(1)
-        for lbl, cmd, obj in [
-            ("校准 M1", "CAL 1", "PrimaryBtn"),
-            ("校准 M2", "CAL 2", "PrimaryBtn"),
-            ("双路校准", "CAL ALL", ""),
-        ]:
-            b = QPushButton(lbl)
-            if obj:
-                b.setObjectName(obj)
-            b.clicked.connect(lambda _=False, c=cmd: self._send(c))
-            r_top.addWidget(b)
+        self._btn_cal: Dict[int, QPushButton] = {}
+        b_cal1 = QPushButton("校准 M1")
+        b_cal1.setObjectName("PrimaryBtn")
+        b_cal1.clicked.connect(lambda: self._send("CAL 1"))
+        b_cal2 = QPushButton("校准 M2")
+        b_cal2.setObjectName("PrimaryBtn")
+        b_cal2.clicked.connect(lambda: self._send("CAL 2"))
+        self._btn_cal_all = QPushButton("双路校准")
+        self._btn_cal_all.clicked.connect(lambda: self._send("CAL ALL"))
+        self._btn_cal[1] = b_cal1
+        self._btn_cal[2] = b_cal2
+        r_top.addWidget(b_cal1)
+        r_top.addWidget(b_cal2)
+        r_top.addWidget(self._btn_cal_all)
         v1.addLayout(r_top)
 
         r_res = QHBoxLayout()
@@ -194,12 +450,15 @@ class CalibrationTab(QWidget):
 
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
+        self._btn_cogcal: Dict[int, QPushButton] = {}
         b_c1 = QPushButton("标定/精修 M1")
         b_c1.setObjectName("PrimaryBtn")
         b_c1.clicked.connect(lambda: self._send("COGCAL 1"))
         b_c2 = QPushButton("标定/精修 M2")
         b_c2.setObjectName("PrimaryBtn")
         b_c2.clicked.connect(lambda: self._send("COGCAL 2"))
+        self._btn_cogcal[1] = b_c1
+        self._btn_cogcal[2] = b_c2
         b_d1 = QPushButton("读 M1 曲线")
         b_d1.clicked.connect(lambda: self._send("COGDUMP 1"))
         b_d2 = QPushButton("读 M2 曲线")
@@ -275,21 +534,25 @@ class CalibrationTab(QWidget):
         fv.setContentsMargins(12, 10, 12, 10)
         fv.setSpacing(8)
 
-        ft = QLabel("1. 10点双向摩擦模型辨识与前馈 (Ic + Bv·|ω|)")
+        ft = QLabel("1. 10点双向摩擦模型辨识与前馈（仅限有感编码器）")
         ft.setProperty("class", "SectionTitle")
         fv.addWidget(ft)
 
         f_btns = QHBoxLayout()
-        for lbl, cmd, obj in [
-            ("辨识 M1 (FRICCAL 1)", "FRICCAL 1", "PrimaryBtn"),
-            ("辨识 M2 (FRICCAL 2)", "FRICCAL 2", "PrimaryBtn"),
-            ("读 M1 点", "FRICDATA 1", ""),
-            ("读 M2 点", "FRICDATA 2", ""),
-        ]:
-            b = QPushButton(lbl)
-            if obj:
-                b.setObjectName(obj)
-            b.clicked.connect(lambda _=False, c=cmd: self._send(c))
+        self._btn_friccal: Dict[int, QPushButton] = {}
+        b_f1 = QPushButton("辨识 M1 (FRICCAL 1)")
+        b_f1.setObjectName("PrimaryBtn")
+        b_f1.clicked.connect(lambda: self._send("FRICCAL 1"))
+        b_f2 = QPushButton("辨识 M2 (FRICCAL 2)")
+        b_f2.setObjectName("PrimaryBtn")
+        b_f2.clicked.connect(lambda: self._send("FRICCAL 2"))
+        self._btn_friccal[1] = b_f1
+        self._btn_friccal[2] = b_f2
+        b_fd1 = QPushButton("读 M1 点")
+        b_fd1.clicked.connect(lambda: self._send("FRICDATA 1"))
+        b_fd2 = QPushButton("读 M2 点")
+        b_fd2.clicked.connect(lambda: self._send("FRICDATA 2"))
+        for b in (b_f1, b_f2, b_fd1, b_fd2):
             f_btns.addWidget(b)
         f_btns.addStretch(1)
         fv.addLayout(f_btns)
@@ -336,13 +599,13 @@ class CalibrationTab(QWidget):
         dv.setContentsMargins(12, 10, 12, 10)
         dv.setSpacing(10)
 
-        dt = QLabel("2. 锁轴死区电压 (+ 相电阻 Rs) 自动辨识与 20 kHz 补偿")
+        dt = QLabel("2. 锁轴死区电压 (+ 相电阻 Rs) 自动辨识与补偿（有感 / 无感通用）")
         dt.setProperty("class", "SectionTitle")
         dv.addWidget(dt)
 
         ddesc = QLabel(
             "在闭环 d 轴零转矩条件下自动扫过 6 个对称电流点（±0.10 ~ ±0.32 A，仅需 ~1.8 秒，转子不转动），"
-            "通过二元最小二乘精确分离等效死区时间 T_eff (ns) 与真实热态相电阻 Rs (Ω)，并在 20 kHz SVPWM 前执行平滑三相电压前馈。"
+            "通过二元最小二乘精确分离等效死区时间 T_eff (ns) 与真实热态相电阻 Rs (Ω)，并在 SVPWM 前执行平滑三相电压前馈（无感电机亦适用）。"
         )
         ddesc.setWordWrap(True)
         ddesc.setProperty("class", "Muted")
@@ -717,15 +980,43 @@ class CalibrationTab(QWidget):
             self._lbl_event.setText(f"最近状态: {line}")
             return
 
+        if line.startswith(("PWMCFG ", "OK PWMCFG ", "BOARD ", "VERSION ")):
+            kv = dict(_KV_RE.findall(line))
+            if "pwm_hz" in kv:
+                try:
+                    self._pwm_hz = int(kv["pwm_hz"])
+                except ValueError:
+                    pass
+            return
+
+        if line.startswith("PARAMS "):
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] in ("M1", "M2"):
+                ax = 1 if parts[1] == "M1" else 2
+                kv = dict(_KV_RE.findall(line))
+                if "sensor" in kv:
+                    self._sensor_mode[ax] = kv["sensor"]
+                    self._refresh_sensor_gating()
+            return
+
         if line.startswith(("M1 ", "M2 ")):
+            ax = 1 if line.startswith("M1 ") else 2
+            kv = dict(_KV_RE.findall(line))
+            if "sens" in kv:
+                s = kv["sens"]
+                self._sensor_mode[ax] = "SENSORLESS" if s in ("SMO", "SENSORLESS") else s
+                self._refresh_sensor_gating()
             m = re.search(r"enc=(\d+)\(ok=(\d),cal=(\d),dir=(-?\d),z0=(-?\d+),err=([0-9.]+)\)", line)
             if m:
                 raw, ok, cal, d, z0, err = m.groups()
-                txt = (
-                    f"{line[:2]}: {'已校准' if cal == '1' else '未校准'} | "
-                    f"dir={d} | zero={int(z0)/1000.0:.4f} rad | err={err}° | raw={raw}"
-                )
-                (self._lbl_m1_res if line.startswith("M1 ") else self._lbl_m2_res).setText(txt)
+                if self._sensor_mode[ax] == "SENSORLESS":
+                    txt = f"M{ax}: 无感 SMO 模式（无需编码器 ALIGN 校准）"
+                else:
+                    txt = (
+                        f"M{ax}: {'已校准' if cal == '1' else '未校准'} | "
+                        f"dir={d} | zero={int(z0)/1000.0:.4f} rad | err={err}° | raw={raw}"
+                    )
+                (self._lbl_m1_res if ax == 1 else self._lbl_m2_res).setText(txt)
             return
 
         if line.startswith("COMP M"):
@@ -746,6 +1037,9 @@ class CalibrationTab(QWidget):
 
                 lbl_c = self._lbl_cog_m1 if ax == 1 else self._lbl_cog_m2
                 self._cog_valid_hw[ax] = bool(cog_v)
+                self._cog_gain_hw[ax] = cog_g
+                if cog_g > 0.05:
+                    self._cog_saved_gain[ax] = cog_g
                 if cog_v:
                     lbl_c.setText(
                         f"M{ax} LUT: 有效 (ILC×{cog_p}) | gain={cog_g:.2f} | RMS={cog_rms:.2f} mA | Peak={cog_pk:.2f} mA | Fric={cog_fr:.2f} mA"
@@ -758,6 +1052,7 @@ class CalibrationTab(QWidget):
 
                 # Friction controls sync
                 f_en = int(kv.get("fric_en", "0")) != 0
+                self._fric_en_hw[ax] = f_en
                 ic_ma = float(kv.get("ic_ma", "0.0"))
                 bv_ua = float(kv.get("bv_ua", "0.0"))
                 vt = float(kv.get("vtrans", "8.0"))
@@ -778,6 +1073,7 @@ class CalibrationTab(QWidget):
 
                 # Deadtime controls sync
                 d_en = int(kv.get("dt_en", "0")) != 0
+                self._dt_en_hw[ax] = d_en
                 d_ns = float(kv.get("dt_ns", "0.0"))
                 d_bl = float(kv.get("dt_blend", "40.0"))
                 d_rs = float(kv.get("dt_rs", "0.0"))
@@ -787,13 +1083,14 @@ class CalibrationTab(QWidget):
                 dw["en"].blockSignals(False)
                 dw["ns"].setValue(d_ns)
                 dw["blend"].setValue(d_bl)
-                vdt_mv = 24.0 * 20000.0 * d_ns * 1e-6
+                vdt_mv = 24.0 * float(self._pwm_hz) * d_ns * 1e-6
                 lbl_d = self._lbl_dt_m1 if ax == 1 else self._lbl_dt_m2
                 lbl_d.setText(
                     f"M{ax} 死区补偿: {'已启用 (ON)' if d_en else '已关闭 (OFF)'}\n"
-                    f"等效死区 T_eff = {d_ns:.1f} ns  (24V @ 20kHz 约 {vdt_mv:.1f} mV)\n"
+                    f"等效死区 T_eff = {d_ns:.1f} ns  (24V @ {self._pwm_hz/1000.0:.0f}kHz 约 {vdt_mv:.1f} mV)\n"
                     f"过零平滑区 = {d_bl:.1f} mA  |  锁轴实测相电阻 Rs = {d_rs:.3f} Ω"
                 )
+                self._refresh_sensor_gating()
             except ValueError:
                 pass
             return
