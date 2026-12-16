@@ -90,6 +90,7 @@ static void apply_cached_pwm_params(uint32_t pwm_hz, uint16_t deadtime_ns)
     g_bsp_deadtime_dtg     = dtg;
     g_bsp_isr_interval_nom = BSP_TIMEBASE_HZ / g_bsp_pwm_hz;
     g_bsp_isr_interval_tol = BSP_TIMEBASE_HZ / 240000U; /* +/-4.17 us */
+    bsp_board_sync_duty_spread(g_bsp_pwm_hz);
 }
 
 uint32_t bsp_pwm_adc_clock_khz(void)

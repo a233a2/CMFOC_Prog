@@ -54,6 +54,7 @@ FAULT_NAMES = {
     10: "ENC_CAL",
     11: "OVERSPEED",
     12: "SMO_LOCK",
+    13: "OVERPOWER",
 }
 
 SENSOR_NAMES = {
@@ -135,6 +136,11 @@ class AxisTelemetry:
     def mech_deg(self) -> float:
         return (self.enc_raw * 360.0) / 4096.0
 
+    @property
+    def elec_power_w(self) -> float:
+        """Signed 3-phase inverter electrical power [W]: +motoring, -regenerating."""
+        return 1.5 * (self.vd_v * self.id_a + self.vq_v * self.iq_a)
+
 
 @dataclass(slots=True)
 class BoardTelemetry:
@@ -166,6 +172,18 @@ class BoardTelemetry:
     @property
     def can_bus_off(self) -> bool:
         return bool(self.board_flags & 0x10)
+
+    @property
+    def hp_mode(self) -> bool:
+        return bool(self.board_flags & 0x20)
+
+    @property
+    def thermal_derate(self) -> bool:
+        return bool(self.board_flags & 0x40)
+
+    @property
+    def net_power_w(self) -> float:
+        return self.axes[0].elec_power_w + self.axes[1].elec_power_w
 
 
 def unpack_telem_payload(payload: bytes, host_time: float) -> BoardTelemetry:
@@ -336,6 +354,23 @@ def parse_motor_id_event(line: str) -> dict[str, str]:
         return {}
     out: dict[str, str] = {"kind": parts[1], "axis": parts[2]}
     for tok in parts[3:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def parse_hpmode_reply(line: str) -> dict[str, str]:
+    """Parse ``HPMODE ...`` or ``OK HPMODE ...`` status replies into a key-value dict."""
+    s = line.strip()
+    if s.startswith("OK HPMODE "):
+        body = s[len("OK HPMODE "):]
+    elif s.startswith("HPMODE "):
+        body = s[len("HPMODE "):]
+    else:
+        return {}
+    out: dict[str, str] = {}
+    for tok in body.split():
         if "=" in tok:
             k, v = tok.split("=", 1)
             out[k] = v

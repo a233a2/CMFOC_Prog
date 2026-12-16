@@ -94,7 +94,8 @@ typedef enum {
     FAULT_ENC_LOSS    = 9U,
     FAULT_ENC_CAL     = 10U,
     FAULT_OVERSPEED   = 11U,
-    FAULT_SMO_LOCK    = 12U
+    FAULT_SMO_LOCK    = 12U,
+    FAULT_OVERPOWER   = 13U
 } axis_fault_t;
 
 typedef enum {

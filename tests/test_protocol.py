@@ -30,6 +30,7 @@ from cmfoc_studio.protocol.constants import (
     crc16_ccitt,
     decode_motor_id_warnings,
     parse_board_identity,
+    parse_hpmode_reply,
     parse_motor_id_event,
     unpack_telem_payload,
 )
@@ -196,6 +197,33 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(fl["kind"], "ID_FAIL")
         self.assertEqual(fl["msg"], "OPEN_PHASE")
         self.assertEqual(parse_motor_id_event("OK START mask=1"), {})
+
+    def test_v140_high_power_mode_protocol_and_power(self) -> None:
+        self.assertEqual(FAULT_NAMES[13], "OVERPOWER")
+
+        # Synthesize back-to-back dyno telemetry: M1 motoring (+100.8W), M2 regen (-42.0W), HP + derate flags
+        ax1 = (4, 0, 3, 0x07 | (2 << 4), 1024, 780, 0, 6000, 6000, 0, 11200, 6200, 12000, 12000, 0, 0, 92, 0)
+        ax2 = (4, 0, 2, 0x07 | (2 << 4), 2048, 450, 0, -6000, -6000, 0, 4667, 6100, 12000, 0, 0, 0, 91, 0)
+        payload = TELEM_STRUCT.pack(77, 12345, 24100, 825, 790, 0x0F | 0x20 | 0x40, *ax1, *ax2)
+        pkt = unpack_telem_payload(payload, 1.0)
+        self.assertTrue(pkt.hp_mode)
+        self.assertTrue(pkt.thermal_derate)
+        self.assertAlmostEqual(pkt.axes[0].elec_power_w, 100.8, delta=0.2)
+        self.assertAlmostEqual(pkt.axes[1].elec_power_w, -42.0, delta=0.2)
+        self.assertAlmostEqual(pkt.net_power_w, 58.8, delta=0.3)
+
+        hp = parse_hpmode_reply(
+            "OK HPMODE en=1 hard_iq=7.00A hard_v=13.2V hard_ocp=7800mA hard_cal=2.50A "
+            "duty=0.80 vbus_max=29.5V t_derate=80.0C t_trip=95.0C p_axis=135W p_total=225W "
+            "scale1=1.00 scale2=1.00 p1=0.0W p2=0.0W"
+        )
+        self.assertEqual(hp["en"], "1")
+        self.assertEqual(hp["hard_iq"], "7.00A")
+        self.assertEqual(hp["hard_ocp"], "7800mA")
+        self.assertEqual(hp["t_trip"], "95.0C")
+        self.assertEqual(hp["p_axis"], "135W")
+        self.assertEqual(hp["p_total"], "225W")
+        self.assertEqual(parse_hpmode_reply("OK START mask=3"), {})
 
 
 if __name__ == "__main__":

@@ -20,12 +20,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __proto_version__, __release__
+from .. import __proto_version__, __release__, __version__
 from ..protocol.constants import (
     BoardTelemetry,
     DEFAULT_UART_BAUD,
     UART_BAUD_CHOICES,
     parse_board_identity,
+    parse_hpmode_reply,
 )
 from ..protocol.uart_link import UartLink, list_uart_ports
 from .tabs.calibration_tab import CalibrationTab
@@ -33,6 +34,7 @@ from .tabs.can_tab import CanTab
 from .tabs.console_tab import ConsoleTab
 from .tabs.dashboard_tab import DashboardTab
 from .tabs.tuning_tab import TuningTab
+from .widgets.hp_dialog import HighPowerSafetyDialog
 
 
 class MainWindow(QMainWindow):
@@ -40,7 +42,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"CMFOC Studio  ·  {__release__}  (Proto v{__proto_version__})")
+        self.setWindowTitle(f"CMFOC Studio v{__version__}  ·  {__release__}  (Proto v{__proto_version__})")
         self.resize(1380, 860)
         self.setMinimumSize(1120, 700)
 
@@ -54,6 +56,11 @@ class MainWindow(QMainWindow):
         self._hw_rev: Optional[str] = None
         self._fw_ver: Optional[str] = None
         self._mcu_name: Optional[str] = None
+
+        # High-Power Mode live state (always boots OFF on board cold-start)
+        self._hp_mode = False
+        self._hp_apply_preset_pending = False
+        self._hp_suppress_popup = False
 
         # Verified Save-to-Flash state machine (prevents silent / missed Flash writes)
         self._save_pending = False
@@ -83,7 +90,7 @@ class MainWindow(QMainWindow):
         self._tabs = QTabWidget()
         self._tabs.setDocumentMode(True)
         self.tab_dash = DashboardTab(self._send_cmd)
-        self.tab_tune = TuningTab(self._send_cmd)
+        self.tab_tune = TuningTab(self._send_cmd, on_toggle_hp=self._on_toggle_hp_mode)
         self.tab_cal = CalibrationTab(self._send_cmd)
         self.tab_can = CanTab(self._send_cmd)
         self.tab_con = ConsoleTab(self._send_cmd)
@@ -106,8 +113,9 @@ class MainWindow(QMainWindow):
         brand.setObjectName("BrandTitle")
         lay.addWidget(brand)
 
-        ver = QLabel(f"{__release__}")
+        ver = QLabel(f"v{__version__}")
         ver.setProperty("class", "Pill")
+        ver.setToolTip(f"{__release__}  ·  Proto v{__proto_version__}")
         lay.addWidget(ver)
 
         self._pill_hw = QLabel("HW: 未连接")
@@ -147,6 +155,19 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._btn_conn)
 
         lay.addStretch(1)
+
+        self._btn_hp = QPushButton("⚡ 标准功率")
+        self._btn_hp.setObjectName("HpBtnOff")
+        self._btn_hp.setToolTip(
+            "点击切换高功率模式 (HPMODE)：解锁至 Iq≤7.0A / OCP≤7.8A / 单轴135W / 净225W / 80°C软降额 / 95°C停机"
+        )
+        self._btn_hp.clicked.connect(self._on_toggle_hp_mode)
+        lay.addWidget(self._btn_hp)
+
+        self._pill_pwr = QLabel("0.0 W")
+        self._pill_pwr.setProperty("class", "Pill")
+        self._pill_pwr.setToolTip("实时双轴净电功率 P1+P2（对拖发电回馈为负值抵消；单轴功率见下方卡片）")
+        lay.addWidget(self._pill_pwr)
 
         self._pill_vbus = QLabel("24V --")
         self._pill_vbus.setProperty("class", "Pill")
@@ -188,7 +209,7 @@ class MainWindow(QMainWindow):
             pill.style().polish(pill)
 
     def _update_hw_badge(self, hw: Optional[str], connected: bool) -> None:
-        base_title = f"CMFOC Studio  ·  {__release__}  (Proto v{__proto_version__})"
+        base_title = f"CMFOC Studio v{__version__}  ·  {__release__}  (Proto v{__proto_version__})"
         if not connected:
             self._pill_hw.setText("HW: 未连接")
             self._pill_hw.setToolTip("当前连接的驱动板硬件版本（连接后自动识别 CMFOC3.0 / CMFOC3.1）")
@@ -211,7 +232,8 @@ class MainWindow(QMainWindow):
         if self._mcu_name:
             tip_parts.append(f"MCU: {self._mcu_name}")
         self._pill_hw.setToolTip("  |  ".join(tip_parts))
-        self.setWindowTitle(f"CMFOC Studio  ·  {hw}  ·  {__release__}  (Proto v{__proto_version__})")
+        hp_tag = "  ·  [🔥 高功率模式]" if self._hp_mode else ""
+        self.setWindowTitle(f"CMFOC Studio v{__version__}  ·  {hw}{hp_tag}  (Proto v{__proto_version__})")
 
     def _on_uart_conn(self, ok: bool, msg: str) -> None:
         self._btn_conn.setText("断开" if ok else "连接")
@@ -229,7 +251,11 @@ class MainWindow(QMainWindow):
         else:
             self._save_pending = False
             self._save_timeout_timer.stop()
+            self._hp_apply_preset_pending = False
+            self._set_hp_ui_state(False)
             self._update_hw_badge(None, connected=False)
+            self._pill_pwr.setText("0.0 W")
+            self._set_pill_class(self._pill_pwr, "Pill")
             self._pill_vbus.setText("24V --")
             self._pill_temp.setText("T --°/--°")
 
@@ -237,8 +263,79 @@ class MainWindow(QMainWindow):
         if not self._uart.is_connected:
             return
         hz = int(self._cmb_rate.currentData())
-        for cmd in ("VERSION", "BOARD", "STATUS", "PARAMS ALL", "PWMCFG", "COMP ALL", "CAN SHOW", f"TELEM BIN {hz}"):
+        for cmd in ("VERSION", "BOARD", "HPMODE", "STATUS", "PARAMS ALL", "PWMCFG", "COMP ALL", "CAN SHOW", f"TELEM BIN {hz}"):
             self._uart.send_command(cmd)
+
+    def _set_hp_ui_state(self, enabled: bool) -> None:
+        self._hp_mode = bool(enabled)
+        if self._hp_mode:
+            self._btn_hp.setText("🔥 高功率 ON")
+            self._btn_hp.setObjectName("HpBtnOn")
+            self._btn_hp.setToolTip(
+                "当前处于高功率模式 (HPMODE=1)：Iq≤7.0A · OCP≤7800mA · 单轴135W / 净225W · "
+                "Vbus≤29.5V · 80°C热降额 / 95°C硬停机 · 双轴故障联锁。点击可切回标准安全模式。"
+            )
+        else:
+            self._btn_hp.setText("⚡ 标准功率")
+            self._btn_hp.setObjectName("HpBtnOff")
+            self._btn_hp.setToolTip(
+                "当前处于标准安全模式 (Iq≤2.0A / OCP≤3.5A / 85°C停机)。点击弹出安全确认并解锁高功率模式。"
+            )
+        self._btn_hp.style().unpolish(self._btn_hp)
+        self._btn_hp.style().polish(self._btn_hp)
+        self.tab_tune.set_hp_mode_visual(self._hp_mode)
+        self.tab_dash.set_hp_mode(self._hp_mode)
+        if self._hw_rev:
+            self._update_hw_badge(self._hw_rev, connected=True)
+
+    def _on_toggle_hp_mode(self) -> None:
+        if not self._uart.is_connected:
+            if not self._hp_suppress_popup:
+                QMessageBox.warning(
+                    self,
+                    "未连接驱动板",
+                    "请先连接 CMFOC 驱动板，再切换高功率模式。",
+                )
+            return
+        if self._hp_mode:
+            self._hp_apply_preset_pending = False
+            self._uart.send_command("HPMODE 0")
+            self._uart.send_command("BOARD")
+            self._uart.send_command("PARAMS ALL")
+            return
+        dlg = HighPowerSafetyDialog(self._hw_rev, self)
+        if dlg.exec() == HighPowerSafetyDialog.DialogCode.Accepted:
+            self._hp_apply_preset_pending = dlg.apply_recommended_limits
+            self._uart.send_command("HPMODE 1")
+            self._uart.send_command("BOARD")
+
+    def _handle_hpmode_reply(self, line: str) -> None:
+        if line.startswith("ERR STOP_BEFORE_HPMODE"):
+            self._hp_apply_preset_pending = False
+            if not self._hp_suppress_popup:
+                QMessageBox.warning(
+                    self,
+                    "请先停机再切换功率模式",
+                    "驱动板拒绝了功率模式切换（ERR STOP_BEFORE_HPMODE）。\n\n"
+                    "请先点击「停止 / STOP」让双路电机停机后再开启或关闭高功率模式。",
+                )
+            return
+        hp = parse_hpmode_reply(line)
+        if not hp:
+            return
+        en = hp.get("en") == "1"
+        self._set_hp_ui_state(en)
+        if line.startswith("OK HPMODE ") and en and self._hp_apply_preset_pending:
+            self._hp_apply_preset_pending = False
+            # Apply safe high-power starter limits: Iq=6.00A, Vlim=12.5V, OCP=7500mA
+            self._uart.send_command("LIMIT ALL 6.00 12.5 7500")
+            self._uart.send_command("PARAMS ALL")
+            self.tab_con.append_line(
+                "[HPMODE] 已解锁高功率模式，并自动同步双轴推荐起手限幅：Iq=6.00A · Vlim=12.5V · OCP=7500mA"
+            )
+        elif line.startswith("OK HPMODE ") and not en:
+            self._uart.send_command("PARAMS ALL")
+            self.tab_con.append_line("[HPMODE] 已切回标准安全模式 (Iq≤2.00A · OCP≤3500mA · 85°C)")
 
     def _on_rate_changed(self) -> None:
         if self._uart.is_connected:
@@ -327,6 +424,7 @@ class MainWindow(QMainWindow):
     def _on_ascii_line(self, line: str) -> None:
         self.tab_con.append_line(line)
         self._handle_flash_save_reply(line)
+        self._handle_hpmode_reply(line)
         ident = parse_board_identity(line)
         if ident:
             if "fw" in ident:
@@ -349,8 +447,29 @@ class MainWindow(QMainWindow):
         self.tab_cal.update_sensor_types(last.axes[0].sensor_type, last.axes[1].sensor_type)
         if (last.host_time - self._last_hud_update) >= 0.15:
             self._last_hud_update = last.host_time
+            if last.hp_mode != self._hp_mode:
+                self._set_hp_ui_state(last.hp_mode)
+            p_net = last.net_power_w
+            p1 = last.axes[0].elec_power_w
+            p2 = last.axes[1].elec_power_w
+            if last.thermal_derate:
+                self._pill_pwr.setText(f"🔥降额 · {p_net:+.1f}W")
+                self._set_pill_class(self._pill_pwr, "PillWarn")
+            elif last.hp_mode:
+                self._pill_pwr.setText(f"Pnet {p_net:+.1f}W")
+                self._set_pill_class(self._pill_pwr, "PillHpOn" if (abs(p1) > 40.0 or abs(p2) > 40.0) else "Pill")
+            else:
+                self._pill_pwr.setText(f"{p_net:+.1f}W")
+                self._set_pill_class(self._pill_pwr, "Pill")
+            self._pill_pwr.setToolTip(
+                f"M1: {p1:+.1f} W  |  M2: {p2:+.1f} W  |  净母线功率: {p_net:+.1f} W"
+                + ("  |  ⚠ 温度超 80°C，已自动线性热降额" if last.thermal_derate else "")
+            )
             self._pill_vbus.setText(f"{last.vbus_v:.2f}V")
             self._pill_temp.setText(f"{last.t1_c:.1f}° / {last.t2_c:.1f}°")
+            tmax = max(last.t1_c, last.t2_c)
+            t_cls = "PillFault" if tmax >= 88.0 else ("PillWarn" if tmax >= 75.0 else "Pill")
+            self._set_pill_class(self._pill_temp, t_cls)
 
     def _on_link_stats(self, fps: float, crc_err: int, seq_gaps: int, kbps: int) -> None:
         self._pill_link.setText(f"{fps:.0f}Hz · {kbps}k · ERR:{crc_err}")

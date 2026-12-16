@@ -43,6 +43,7 @@ class AxisControlCard(QFrame):
         self._syncing = False
         self._last_stype: int = -1
         self._max_rpm: int = 0  # 0 = unlimited
+        self._hp_mode: bool = False
         self._build_ui()
         self._apply_speed_ui_range()
 
@@ -85,7 +86,7 @@ class AxisControlCard(QFrame):
         grid.setVerticalSpacing(4)
         self._m_iq = self._metric(grid, 0, 0, "Iq (A)")
         self._m_pos = self._metric(grid, 0, 1, "多圈位置 (°)")
-        self._m_vq = self._metric(grid, 1, 0, "Vq (V)")
+        self._m_vq = self._metric(grid, 1, 0, "Vq / 电功率")
         self._m_isr = self._metric(grid, 1, 1, "ISR / Duty")
         self._m_fault = self._metric(grid, 2, 0, "故障状态", span=2)
         mid.addLayout(grid, 1)
@@ -167,6 +168,34 @@ class AxisControlCard(QFrame):
         grid.addLayout(box, row, col, 1, span)
         return v
 
+    def set_hp_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._hp_mode:
+            return
+        self._hp_mode = enabled
+        if self._cmb_mode.currentText() == "TORQUE":
+            self._apply_torque_ui_range()
+
+    def _apply_torque_ui_range(self) -> None:
+        self._syncing = True
+        if self._hp_mode:
+            self._spn_target.setRange(-7.0, 7.0)
+            self._spn_target.setDecimals(2)
+            self._spn_target.setSingleStep(0.25)
+            self._spn_target.setSuffix(" A")
+            self._slider.setRange(-650, 650)  # * 0.01 A -> +/-6.50 A
+            self._quick_vals = [-5.0, -2.0, 0.0, 2.0, 5.0]
+        else:
+            self._spn_target.setRange(-2.0, 2.0)
+            self._spn_target.setDecimals(3)
+            self._spn_target.setSingleStep(0.05)
+            self._spn_target.setSuffix(" A")
+            self._slider.setRange(-50, 50)  # * 0.01 A
+            self._quick_vals = [-0.25, -0.10, 0.0, 0.10, 0.25]
+        for b, v in zip(self._quick_btns, self._quick_vals):
+            b.setText("0" if v == 0 else (f"{v:+.1f}" if abs(v) >= 1.0 else f"{v:+.2f}"))
+        self._syncing = False
+
     def set_max_rpm(self, max_rpm: int) -> None:
         max_rpm = max(0, int(max_rpm))
         if max_rpm == self._max_rpm:
@@ -218,12 +247,14 @@ class AxisControlCard(QFrame):
             self._slider.setRange(-360, 360)
             self._quick_vals = [-360.0, -180.0, 0.0, 180.0, 360.0]
         elif mode == "TORQUE":
-            self._spn_target.setRange(-1.5, 1.5)
-            self._spn_target.setDecimals(3)
-            self._spn_target.setSingleStep(0.05)
-            self._spn_target.setSuffix(" A")
-            self._slider.setRange(-50, 50)  # * 0.01 A
-            self._quick_vals = [-0.25, -0.10, 0.0, 0.10, 0.25]
+            self._syncing = False
+            self._apply_torque_ui_range()
+            self._syncing = True
+            self._spn_target.setValue(0.0)
+            self._slider.setValue(0)
+            self._syncing = False
+            self._send(f"MODE {self._ax} {mode}")
+            return
         elif mode == "OPEN":
             self._spn_target.setRange(-200.0, 200.0)
             self._spn_target.setDecimals(1)
@@ -341,7 +372,7 @@ class AxisControlCard(QFrame):
 
         self._m_iq.setText(f"{a.iq_a:+.3f} / {a.iq_ref_a:+.2f}")
         self._m_pos.setText(f"{a.pos_deg:+.1f}°")
-        self._m_vq.setText(f"{a.vq_v:+.2f} V")
+        self._m_vq.setText(f"{a.vq_v:+.2f}V · {a.elec_power_w:+.1f}W")
         self._m_isr.setText(f"{a.isr_us:.1f}µs · {a.duty_pm/10.0:.0f}%")
         self._m_fault.setText("正常 (NONE)" if a.fault == 0 else f"⚠ {flt_name}")
         self._m_fault.setStyleSheet(
@@ -430,6 +461,10 @@ class DashboardTab(QWidget):
             return
         self.card_m1.refresh_text_10hz(self._latest_pkt)
         self.card_m2.refresh_text_10hz(self._latest_pkt)
+
+    def set_hp_mode(self, enabled: bool) -> None:
+        self.card_m1.set_hp_mode(enabled)
+        self.card_m2.set_hp_mode(enabled)
 
     def handle_ascii_line(self, line: str) -> None:
         if not line.startswith("PARAMS "):

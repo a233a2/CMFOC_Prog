@@ -4,6 +4,70 @@
 
 static volatile uint32_t g_systick_ms = 0U;
 
+/* Live SRAM-cached safety envelope (cold-boots to Standard bench-safe mode) */
+uint8_t  g_bsp_hp_mode            = 0U;
+float    g_bsp_max_duty_spread    = BSP_STD_MAX_DUTY_SPREAD;
+uint32_t g_bsp_bus_ready_max_mv   = BSP_STD_BUS_READY_MAX_MV;
+uint32_t g_bsp_bus_run_max_mv     = BSP_STD_BUS_RUN_MAX_MV;
+int32_t  g_bsp_temp_derate_c10    = BSP_STD_TEMP_DERATE_C10;
+int32_t  g_bsp_temp_trip_c10      = BSP_STD_TEMP_TRIP_C10;
+float    g_bsp_hard_iq_lim_a      = BSP_STD_HARD_IQ_LIM_A;
+float    g_bsp_hard_vlim_v        = BSP_STD_HARD_VLIM_V;
+uint32_t g_bsp_hard_ocp_ma        = BSP_STD_HARD_OCP_MA;
+float    g_bsp_hard_cal_a         = BSP_STD_HARD_CAL_A;
+float    g_bsp_hard_power_axis_w  = BSP_STD_POWER_AXIS_W;
+float    g_bsp_hard_power_total_w = BSP_STD_POWER_TOTAL_W;
+float    g_bsp_thermal_scale[2]   = { 1.0f, 1.0f };
+
+void bsp_board_sync_duty_spread(uint32_t pwm_hz)
+{
+    if (g_bsp_hp_mode == 0U) {
+        g_bsp_max_duty_spread = BSP_STD_MAX_DUTY_SPREAD;
+        return;
+    }
+    if (pwm_hz <= 16000U) {
+        g_bsp_max_duty_spread = BSP_HP_MAX_DUTY_LO_HZ;
+    } else if (pwm_hz <= 20000U) {
+        g_bsp_max_duty_spread = BSP_HP_MAX_DUTY_MID_HZ;
+    } else {
+        g_bsp_max_duty_spread = BSP_HP_MAX_DUTY_HI_HZ;
+    }
+}
+
+void bsp_board_set_hp_mode(bool enable)
+{
+    __disable_irq();
+    if (enable) {
+        g_bsp_hp_mode            = 1U;
+        g_bsp_bus_ready_max_mv   = BSP_HP_BUS_READY_MAX_MV;
+        g_bsp_bus_run_max_mv     = BSP_HP_BUS_RUN_MAX_MV;
+        g_bsp_temp_derate_c10    = BSP_HP_TEMP_DERATE_C10;
+        g_bsp_temp_trip_c10      = BSP_HP_TEMP_TRIP_C10;
+        g_bsp_hard_iq_lim_a      = BSP_HP_HARD_IQ_LIM_A;
+        g_bsp_hard_vlim_v        = BSP_HP_HARD_VLIM_V;
+        g_bsp_hard_ocp_ma        = BSP_HP_HARD_OCP_MA;
+        g_bsp_hard_cal_a         = BSP_HP_HARD_CAL_A;
+        g_bsp_hard_power_axis_w  = BSP_HP_POWER_AXIS_W;
+        g_bsp_hard_power_total_w = BSP_HP_POWER_TOTAL_W;
+    } else {
+        g_bsp_hp_mode            = 0U;
+        g_bsp_bus_ready_max_mv   = BSP_STD_BUS_READY_MAX_MV;
+        g_bsp_bus_run_max_mv     = BSP_STD_BUS_RUN_MAX_MV;
+        g_bsp_temp_derate_c10    = BSP_STD_TEMP_DERATE_C10;
+        g_bsp_temp_trip_c10      = BSP_STD_TEMP_TRIP_C10;
+        g_bsp_hard_iq_lim_a      = BSP_STD_HARD_IQ_LIM_A;
+        g_bsp_hard_vlim_v        = BSP_STD_HARD_VLIM_V;
+        g_bsp_hard_ocp_ma        = BSP_STD_HARD_OCP_MA;
+        g_bsp_hard_cal_a         = BSP_STD_HARD_CAL_A;
+        g_bsp_hard_power_axis_w  = BSP_STD_POWER_AXIS_W;
+        g_bsp_hard_power_total_w = BSP_STD_POWER_TOTAL_W;
+        g_bsp_thermal_scale[0]   = 1.0f;
+        g_bsp_thermal_scale[1]   = 1.0f;
+    }
+    bsp_board_sync_duty_spread(g_bsp_pwm_hz);
+    __enable_irq();
+}
+
 void SysTick_Handler(void)
 {
     ++g_systick_ms;

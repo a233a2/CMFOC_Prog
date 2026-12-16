@@ -72,6 +72,8 @@ typedef struct {
     uint32_t          next_state;
     uint32_t          prev_samples;
     uint32_t          overtemp_ms;
+    uint32_t          overpower_ms;
+    float             elec_power_w;
     uint8_t           bus_fault_streak;
     volatile uint32_t pending;
     volatile uint8_t  done_evt_flag;
@@ -90,6 +92,7 @@ static bool         g_flash_loaded   = false;
 static bool         g_keep_armed     = false;
 static uint32_t     g_last_keep_ms   = 0U;
 static uint32_t     g_keep_timeout_ms = 2000U;
+static uint32_t     g_total_overpower_ms = 0U;
 
 /* Non-blocking UART dump pumps (zero tx_drops, zero 2 kHz jitter) */
 static bool         g_cog_dump_active  = false;
@@ -111,7 +114,30 @@ static void trip_axis(drive_axis_t *d, axis_fault_t reason)
     axis_bridge_off(d);
     g_board.ax[d->idx].fault = (uint32_t)reason;
     g_board.ax[d->idx].state = AXIS_FAULT;
-    d->pending = PENDING_NONE;
+    d->pending               = PENDING_NONE;
+    d->overpower_ms          = 0U;
+    d->elec_power_w          = 0.0f;
+
+    /* High-Power Mode dual-axis fault interlock (critical for back-to-back dyno safety):
+     * if one axis faults under high load, immediately disarm the peer axis too. */
+    if (BSP_HP_MODE != 0U) {
+        drive_axis_t *peer = &g_drv[1U - d->idx];
+        volatile axis_telem_t *pt = &g_board.ax[peer->idx];
+        if ((pt->bridge_on != 0U) ||
+            ((pt->state != AXIS_READY) && (pt->state != AXIS_FAULT) && (pt->state != AXIS_CALIBRATE_ADC))) {
+            axis_bridge_off(peer);
+            pt->state          = AXIS_READY;
+            pt->id_ma          = 0;
+            pt->iq_ma          = 0;
+            pt->iq_ref_ma      = 0;
+            pt->vd_mv          = 0;
+            pt->vq_mv          = 0;
+            pt->duty_spread_pm = 0U;
+            peer->pending      = PENDING_NONE;
+            peer->overpower_ms = 0U;
+            peer->elec_power_w = 0.0f;
+        }
+    }
 }
 
 static void trip_both(axis_fault_t reason)
@@ -358,7 +384,8 @@ static void on_adc_axis_20k(unsigned idx, const bsp_adc_sample_t *s)
     if (peak > t->peak_ma) { t->peak_ma = peak; }
     t->iu_ma = (int32_t)(1000.0f * iu);
     t->iv_ma = (int32_t)(1000.0f * iv);
-    if (peak >= d->foc.cfg.ocp_ma) {
+    const uint32_t eff_ocp = (d->foc.cfg.ocp_ma < BSP_HARD_OCP_MA) ? d->foc.cfg.ocp_ma : BSP_HARD_OCP_MA;
+    if (peak >= eff_ocp) {
         trip_axis(d, FAULT_OVERCURRENT);
         goto done_isr;
     }
@@ -443,12 +470,15 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
     p->vbus_mv   = (uint16_t)((g_board.bus_mv > 65535U) ? 65535U : g_board.bus_mv);
     p->t1_c10    = clip_i16(bsp_temp_get_c10(0U));
     p->t2_c10    = clip_i16(bsp_temp_get_c10(1U));
+    const bool thermal_derating = (g_bsp_thermal_scale[0] < 0.995f) || (g_bsp_thermal_scale[1] < 0.995f);
     p->board_flags = (uint16_t)(
-        (g_board.fault_pin ? 0x01U : 0x00U) |
-        (g_flash_loaded    ? 0x02U : 0x00U) |
-        (cst.hw.ready      ? 0x04U : 0x00U) |
+        (g_board.fault_pin   ? 0x01U : 0x00U) |
+        (g_flash_loaded      ? 0x02U : 0x00U) |
+        (cst.hw.ready        ? 0x04U : 0x00U) |
         (ccfg.motion_enabled ? 0x08U : 0x00U) |
-        (cst.hw.bus_off    ? 0x10U : 0x00U));
+        (cst.hw.bus_off      ? 0x10U : 0x00U) |
+        ((BSP_HP_MODE != 0U) ? 0x20U : 0x00U) |
+        (thermal_derating    ? 0x40U : 0x00U));
 
     for (unsigned i = 0U; i < 2U; ++i) {
         axis_telem_t a;
@@ -678,23 +708,50 @@ static void reply_version(void)
     (void)bsp_uart_puts(buf);
 }
 
+static void reply_hpmode(const char *prefix)
+{
+    char buf[320];
+    (void)snprintf(buf, sizeof(buf),
+        "%s en=%u hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA hard_cal=%.2fA duty=%.2f "
+        "vbus_max=%.1fV t_derate=%ld.%01ldC t_trip=%ld.%01ldC p_axis=%.0fW p_total=%.0fW "
+        "scale1=%.2f scale2=%.2f p1=%.1fW p2=%.1fW\r\n",
+        prefix, (unsigned)BSP_HP_MODE,
+        (double)BSP_HARD_IQ_LIM_A, (double)BSP_HARD_VLIM_V,
+        (unsigned)BSP_HARD_OCP_MA, (double)BSP_HARD_CAL_A, (double)BSP_MAX_DUTY_SPREAD,
+        (double)BSP_BUS_RUN_MAX_MV * 0.001,
+        (long)(BSP_TEMP_DERATE_C10 / 10), (long)labs((long)(BSP_TEMP_DERATE_C10 % 10)),
+        (long)(BSP_TEMP_TRIP_C10 / 10), (long)labs((long)(BSP_TEMP_TRIP_C10 % 10)),
+        (double)BSP_HARD_POWER_AXIS_W, (double)BSP_HARD_POWER_TOTAL_W,
+        (double)g_bsp_thermal_scale[0], (double)g_bsp_thermal_scale[1],
+        (double)g_drv[0].elec_power_w, (double)g_drv[1].elec_power_w);
+    (void)bsp_uart_puts(buf);
+}
+
 static void reply_board(void)
 {
     bsp_uart_stats_t us;
     flash_store_info_t fi;
     bsp_uart_get_stats(&us);
     flash_store_get_info(&fi);
-    char buf[352];
+    char buf[448];
     (void)snprintf(buf, sizeof(buf),
         "BOARD release=%s hw=%s vbus=%lu.%03luV flt_ok=%u T1=%ld.%01ldC T2=%ld.%01ldC "
-        "hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA pwm_hz=%lu dt_ns=%u enc_us=%lu flash=%u(saves=%lu,cog=%u) "
+        "hp=%u hard_iq=%.2fA hard_v=%.1fV hard_ocp=%umA hard_cal=%.2fA duty=%.2f "
+        "vbus_max=%.1fV t_derate=%ld.%01ldC t_trip=%ld.%01ldC p_axis=%.0fW p_total=%.0fW "
+        "pwm_hz=%lu dt_ns=%u enc_us=%lu flash=%u(saves=%lu,cog=%u) "
         "uart_baud=%lu rxerr=%lu txdrop=%lu uptime_ms=%lu\r\n",
         CMFOC_RELEASE_TAG, CMFOC_HW_REV_STR,
         (unsigned long)(g_board.bus_mv / 1000U), (unsigned long)(g_board.bus_mv % 1000U),
         (unsigned)g_board.fault_pin,
         (long)(bsp_temp_get_c10(0U) / 10), (long)labs((long)(bsp_temp_get_c10(0U) % 10)),
         (long)(bsp_temp_get_c10(1U) / 10), (long)labs((long)(bsp_temp_get_c10(1U) % 10)),
+        (unsigned)BSP_HP_MODE,
         (double)BSP_HARD_IQ_LIM_A, (double)BSP_HARD_VLIM_V, (unsigned)BSP_HARD_OCP_MA,
+        (double)BSP_HARD_CAL_A, (double)BSP_MAX_DUTY_SPREAD,
+        (double)BSP_BUS_RUN_MAX_MV * 0.001,
+        (long)(BSP_TEMP_DERATE_C10 / 10), (long)labs((long)(BSP_TEMP_DERATE_C10 % 10)),
+        (long)(BSP_TEMP_TRIP_C10 / 10), (long)labs((long)(BSP_TEMP_TRIP_C10 % 10)),
+        (double)BSP_HARD_POWER_AXIS_W, (double)BSP_HARD_POWER_TOTAL_W,
         (unsigned long)BSP_PWM_REQ_HZ, (unsigned)BSP_DEADTIME_NS,
         (unsigned long)g_board.enc_loop_us_max,
         fi.valid ? 1U : 0U, (unsigned long)fi.save_count, fi.cog_valid ? 1U : 0U,
@@ -1606,6 +1663,30 @@ static void handle_cli(char *cmd, uint32_t now_ms)
         }
         (void)snprintf(reply, sizeof(reply), "OK DEFAULTS mask=%lu\r\n", (unsigned long)mask);
         (void)bsp_uart_puts(reply);
+    } else if ((strcmp(s, "HPMODE") == 0) || (strncmp(s, "HPMODE ", 7U) == 0)) {
+        const char *p = (s[6] == '\0') ? "" : skip_ws(s + 7);
+        if ((*p == '\0') || (strcmp(p, "SHOW") == 0)) {
+            reply_hpmode("HPMODE");
+            return;
+        }
+        bool want_on = false;
+        if ((strcmp(p, "1") == 0) || (strcmp(p, "ON") == 0)) {
+            want_on = true;
+        } else if ((strcmp(p, "0") == 0) || (strcmp(p, "OFF") == 0)) {
+            want_on = false;
+        } else {
+            (void)bsp_uart_puts("ERR HPMODE <0|1|OFF|ON|SHOW>\r\n");
+            return;
+        }
+        if (any_bridge_active()) {
+            (void)bsp_uart_puts("ERR STOP_BEFORE_HPMODE\r\n");
+            return;
+        }
+        bsp_board_set_hp_mode(want_on);
+        g_drv[0].overpower_ms = 0U;
+        g_drv[1].overpower_ms = 0U;
+        g_total_overpower_ms  = 0U;
+        reply_hpmode("OK HPMODE");
     } else if ((strcmp(s, "PWMCFG") == 0) || (strncmp(s, "PWMCFG ", 7U) == 0)) {
         const char *p = (s[6] == '\0') ? "" : skip_ws(s + 7);
         if ((*p == '\0') || (strcmp(p, "SHOW") == 0)) {
@@ -2013,7 +2094,7 @@ static void handle_cli(char *cmd, uint32_t now_ms)
             "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS>\r\n"
             "  SMO <m> <gain_V> <i_start_A> <handoff_rpm> [pll_hz] | ABZ <m> <cpr>\r\n"
             "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
-            "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm] | MAXRPM <m> <0|rpm> | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
+            "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm] | MAXRPM <m> <0|rpm> | HPMODE [0|1] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
             "  COGCAL <1|2> | COGCLEAR [m] | COGGAIN <m> <g> | COGDUMP <1|2>\r\n"
             "  FRICCAL <1|2> | FRIC <m> <ON|OFF> | FRICSET <m> <ic_mA> <bv_uA> [vt] | FRICDATA <1|2>\r\n"
             "  DTCAL <1|2> | DT <m> <ON|OFF> | DTSET <m> <ns> [blend_mA]\r\n"
@@ -2320,12 +2401,26 @@ int main(void)
             (void)bsp_uart_puts("EVENT STOP KEEPALIVE_TIMEOUT\r\n");
         }
 
-        /* 6. 10 Hz NTC conversion & over-temperature protection */
+        /* 6. 10 Hz NTC conversion, smooth thermal foldback (HP mode) & over-temperature protection */
         if ((uint32_t)(now_ms - last_temp_ms) >= 100U) {
             last_temp_ms = now_ms;
             bsp_temp_update_10hz();
             for (unsigned i = 0U; i < 2U; ++i) {
-                if ((bsp_temp_get_c10(i) > BSP_TEMP_TRIP_C10) && (g_board.ax[i].bridge_on != 0U)) {
+                const int32_t tc10 = bsp_temp_get_c10(i);
+                if (BSP_HP_MODE != 0U) {
+                    if (tc10 <= BSP_HP_TEMP_DERATE_C10) {
+                        g_bsp_thermal_scale[i] = 1.0f;
+                    } else if (tc10 >= BSP_HP_TEMP_FLOOR_C10) {
+                        g_bsp_thermal_scale[i] = 0.40f;
+                    } else {
+                        const float frac = (float)(tc10 - BSP_HP_TEMP_DERATE_C10) /
+                                           (float)(BSP_HP_TEMP_FLOOR_C10 - BSP_HP_TEMP_DERATE_C10);
+                        g_bsp_thermal_scale[i] = 1.0f - 0.60f * frac;
+                    }
+                } else {
+                    g_bsp_thermal_scale[i] = 1.0f;
+                }
+                if ((tc10 > BSP_TEMP_TRIP_C10) && (g_board.ax[i].bridge_on != 0U)) {
                     g_drv[i].overtemp_ms += 100U;
                     if (g_drv[i].overtemp_ms >= BSP_TEMP_HOLD_MS) {
                         __disable_irq();
@@ -2338,9 +2433,10 @@ int main(void)
             }
         }
 
-        /* 7. 500 Hz supervisor: ADC ISR liveness, hardware watchdog, status LED */
+        /* 7. 500 Hz supervisor: ADC ISR liveness, electrical power guard, hardware watchdog, status LED */
         const uint32_t sup_now = bsp_millis();
         if ((uint32_t)(sup_now - last_sup_ms) >= 2U) {
+            const uint32_t sup_dt_ms = (uint32_t)(sup_now - last_sup_ms);
             last_sup_ms = sup_now;
             bool any_active = false;
             bool any_fault  = false;
@@ -2352,8 +2448,42 @@ int main(void)
                     __enable_irq();
                 }
                 g_drv[i].prev_samples = s;
-                if (g_board.ax[i].bridge_on != 0U)     { any_active = true; }
+                if (g_board.ax[i].bridge_on != 0U) {
+                    any_active = true;
+                    axis_telem_t snap;
+                    snapshot_axis(i, &snap);
+                    /* Instantaneous 3-phase electrical power: P = 1.5 * (vd*id + vq*iq) [W] */
+                    const float p_inst = 1.5e-6f *
+                        ((float)snap.vd_mv * (float)snap.id_ma + (float)snap.vq_mv * (float)snap.iq_ma);
+                    g_drv[i].elec_power_w += 0.04f * (p_inst - g_drv[i].elec_power_w);
+                    if (fabsf(g_drv[i].elec_power_w) > BSP_HARD_POWER_AXIS_W) {
+                        g_drv[i].overpower_ms += sup_dt_ms;
+                        if (g_drv[i].overpower_ms >= BSP_OVERPOWER_HOLD_MS) {
+                            __disable_irq();
+                            trip_axis(&g_drv[i], FAULT_OVERPOWER);
+                            __enable_irq();
+                        }
+                    } else {
+                        g_drv[i].overpower_ms = 0U;
+                    }
+                } else {
+                    g_drv[i].elec_power_w = 0.0f;
+                    g_drv[i].overpower_ms = 0U;
+                }
                 if (g_board.ax[i].state == AXIS_FAULT) { any_fault  = true; }
+            }
+            /* Net bus input power guard (protects F1 10A input fuse; back-to-back regen cancels net draw!) */
+            const float p_net_w = g_drv[0].elec_power_w + g_drv[1].elec_power_w;
+            if (any_active && (p_net_w > BSP_HARD_POWER_TOTAL_W)) {
+                g_total_overpower_ms += sup_dt_ms;
+                if (g_total_overpower_ms >= BSP_OVERPOWER_HOLD_MS) {
+                    g_total_overpower_ms = 0U;
+                    __disable_irq();
+                    trip_both(FAULT_OVERPOWER);
+                    __enable_irq();
+                }
+            } else {
+                g_total_overpower_ms = 0U;
             }
             bsp_board_watchdog_feed();
 

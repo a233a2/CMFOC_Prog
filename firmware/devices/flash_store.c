@@ -285,7 +285,7 @@ static void apply_axis_record(const flash_axis_rec_t *r, foc_axis_t *ax, volatil
         if (!isfinite(ax->cfg.smo_gain_v) || (ax->cfg.smo_gain_v < 0.8f) || (ax->cfg.smo_gain_v > 24.0f)) {
             ax->cfg.smo_gain_v = FOC_DEF_SMO_GAIN_V;
         }
-        if (!isfinite(ax->cfg.smo_i_start_a) || (ax->cfg.smo_i_start_a < 0.10f) || (ax->cfg.smo_i_start_a > BSP_HARD_CAL_A)) {
+        if (!isfinite(ax->cfg.smo_i_start_a) || (ax->cfg.smo_i_start_a < 0.10f) || (ax->cfg.smo_i_start_a > BSP_HP_HARD_CAL_A)) {
             ax->cfg.smo_i_start_a = FOC_DEF_SMO_ISTART_A;
         }
         if (!isfinite(ax->cfg.smo_handoff_rpm) || (ax->cfg.smo_handoff_rpm < 60.0f) || (ax->cfg.smo_handoff_rpm > 1500.0f)) {

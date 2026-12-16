@@ -238,6 +238,46 @@ QPushButton#EStopBtn:pressed {{
     background-color: #991B1B;
 }}
 
+QPushButton#HpBtnOff {{
+    background-color: #192235;
+    border: 1px solid #475569;
+    border-radius: 7px;
+    color: #CBD5E1;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 5px 12px;
+}}
+QPushButton#HpBtnOff:hover {{
+    background-color: #2B2112;
+    border-color: #F59E0B;
+    color: #FCD34D;
+}}
+
+QPushButton#HpBtnOn {{
+    background-color: #7C2D12;
+    border: 2px solid #FB923C;
+    border-radius: 7px;
+    color: #FFF7ED;
+    font-size: 12px;
+    font-weight: 800;
+    padding: 5px 12px;
+}}
+QPushButton#HpBtnOn:hover {{
+    background-color: #9A3412;
+    border-color: #FDBA74;
+}}
+
+QLabel.PillHpOn {{
+    background-color: #431407;
+    border: 1px solid #FB923C;
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: #FDBA74;
+}}
+
 QPushButton.PresetBtn {{
     background-color: #161F31;
     border: 1px solid #293650;

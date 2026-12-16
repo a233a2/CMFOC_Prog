@@ -230,7 +230,8 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
         }
     }
 
-    const float iq_lim = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
+    const float th_scale = (ax->axis_idx < 2U) ? g_bsp_thermal_scale[ax->axis_idx] : 1.0f;
+    const float iq_lim   = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A) * th_scale;
 
     if (bridge_active && (t->state == AXIS_RUN) && is_smo &&
         (cmd->mode != MODE_OPEN) && (cmd->mode != MODE_OFF)) {
@@ -597,7 +598,8 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
             duty->u = duty->v = duty->w = 0.5f;
             return FAULT_NONE;
         } else if ((t->state == AXIS_RUN) && (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO)) {
-            const float iq_lim = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
+            const float th_scale = (ax->axis_idx < 2U) ? g_bsp_thermal_scale[ax->axis_idx] : 1.0f;
+            const float iq_lim   = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A) * th_scale;
             const axis_fault_t smo_flt = foc_smo_step_20k(
                 &ax->smo, cfg, cmd, ia, ib, ax->fast.iq_cmd, iq_lim,
                 &theta_e, &omega_e, &id_ref, &iq_ref);
@@ -639,7 +641,8 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
                 return FAULT_ENC_CAL;
             }
 
-            const float iq_lim = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
+            const float th_scale = (ax->axis_idx < 2U) ? g_bsp_thermal_scale[ax->axis_idx] : 1.0f;
+            const float iq_lim   = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A) * th_scale;
             if (t->state == AXIS_DT_CAL) {
                 id_ref  = foc_dt_get_id_ref_20k(ax);
                 iq_ref  = 0.0f;
@@ -783,7 +786,7 @@ const char *foc_fault_name(uint32_t f)
     static const char *const names[] = {
         "NONE", "CLOCK", "ADC_OFFSET", "ADC_TIMEOUT", "TIMING",
         "BUS_RANGE", "DRIVER_BKIN", "OVERCURRENT", "OVERTEMP",
-        "ENC_LOSS", "ENC_CAL", "OVERSPEED", "SMO_LOCK"
+        "ENC_LOSS", "ENC_CAL", "OVERSPEED", "SMO_LOCK", "OVERPOWER"
     };
     return (f < (sizeof(names) / sizeof(names[0]))) ? names[f] : "?";
 }

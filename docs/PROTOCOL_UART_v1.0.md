@@ -24,11 +24,11 @@ Total wire size: **103 bytes/frame** (500 Hz = 51.5 KB/s = 34.3% of 1.5 Mbps lin
 - `uptime_ms (u32)`: MCU millisecond uptime
 - `vbus_mv (u16)`: DC bus voltage in mV
 - `t1_c10 (i16)`, `t2_c10 (i16)`: M1/M2 NTC temperatures in `0.1 °C`
-- `board_flags (u16)`: `bit0=flt_ok`, `bit1=flash_valid`, `bit2=can_ready`, `bit3=can_auth`, `bit4=can_bus_off`
+- `board_flags (u16)`: `bit0=flt_ok`, `bit1=flash_valid`, `bit2=can_ready`, `bit3=can_auth`, `bit4=can_bus_off`, `bit5=hp_mode`, `bit6=thermal_derate`
 
 ### Per-Axis Block ×2 (40 B each, `<BBBBHHhhhhhHiiiiHh`)
 - `state (u8)`: `0=CAL_ADC, 1=READY, 2=BOOT, 3=ENC_CAL, 4=RUN, 5=FAULT, 6=COG_CAL, 7=FRIC_CAL, 8=DT_CAL, 9=STEP_CAP, 10=MOTOR_ID`
-- `fault (u8)`: `0=NONE, 1=CLOCK, 2=ADC_OFFSET, 3=ADC_TIMEOUT, 4=TIMING, 5=BUS_RANGE, 6=DRIVER_BKIN, 7=OVERCURRENT, 8=OVERTEMP, 9=ENC_LOSS, 10=ENC_CAL, 11=OVERSPEED, 12=SMO_LOCK`
+- `fault (u8)`: `0=NONE, 1=CLOCK, 2=ADC_OFFSET, 3=ADC_TIMEOUT, 4=TIMING, 5=BUS_RANGE, 6=DRIVER_BKIN, 7=OVERCURRENT, 8=OVERTEMP, 9=ENC_LOSS, 10=ENC_CAL, 11=OVERSPEED, 12=SMO_LOCK, 13=OVERPOWER`
 - `mode (u8)`: `0=OFF, 1=OPEN, 2=TORQUE, 3=SPEED, 4=POS, 5=MIT`
 - `flags (u8)`: `bit0=bridge_on`, `bit1=enc_ok`, `bit2=enc_cal`, `bit3=cur_explicit`, `bits[5:4]=sensor_type`, `bit6=ff_enable`, `bit7=comp_active`
 - `enc_raw (u16)`: 12-bit encoder raw count `[0..4095]`
@@ -55,7 +55,7 @@ All commands end with `\r\n` or `\n` and are case-insensitive. Axis selector `<m
 | **Targets** | `OPEN <m> <vq_V> <rpm> [vd_V]`, `IQ <m> <A>`, `RPM <m> <rpm>`, `POS <m> <deg>`, `MIT <m> <p> <v> <kp> <kd> <t>` |
 | **Motor/Sensor** | `MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb>`, `SENSOR <m> <AS5600\|SPI\|ABZ\|SENSORLESS>` |
 | **Tuning** | `TUNE <m> CUR <bw_hz>`, `TUNE <m> CURPI <kp> <ki>`, `TUNE <m> SPD <kp> <ki> [accel]`, `TUNE <m> POS <kp> <kd> [vmax]`, `TUNE <m> OBS <pll> <lpf> [lag_us]`, `TUNE <m> FF <0\|1>` |
-| **Limits/NVM** | `LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm]`, `MAXRPM <m> <0\|60..60000>` (`0` = unlimited), `DEFAULTS [m]`, `CAL <m>`, `SAVE`, `LOAD`, `ERASE` |
+| **Limits/NVM** | `LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm]`, `MAXRPM <m> <0\|60..60000>` (`0` = unlimited), `HPMODE [0\|1\|OFF\|ON\|SHOW]` (High-Power Mode unlock; cold-boots OFF; requires stopped bridges), `DEFAULTS [m]`, `CAL <m>`, `SAVE`, `LOAD`, `ERASE` |
 | **PWM/Deadtime** | `PWMCFG [SHOW]`, `PWMCFG <10000..30000> [100..1500]` (runtime 10–30 kHz carrier & 100–1500 ns 4-segment hardware deadtime; requires stopped bridges, persists via `SAVE`), `DEADTIME <100..1500>` |
 | **Anti-Cogging** | `COGCAL <1\|2>` (256-bin bidirectional ILC; repeat for iterative refinement), `COGCLEAR [m]`, `COGGAIN <m> <0..1.5>`, `COGDUMP <1\|2>` |
 | **Friction/Deadtime** | `FRICCAL <1\|2>`, `FRIC <m> <ON\|OFF>`, `FRICSET <m> <ic_mA> <bv_uA_rpm> [vtrans]`, `FRICDATA <1\|2>`, `DTCAL <1\|2>`, `DT <m> <ON\|OFF>`, `DTSET <m> <ns> [blend_mA]` |
@@ -65,7 +65,7 @@ All commands end with `\r\n` or `\n` and are case-insensitive. Axis selector `<m
 | **CAN0** | `CAN SHOW`, `CAN MODE <ENABLE\|DISABLE>`, `CAN BAUD <125..1000>`, `CAN ID <1\|2> <rx> <master>`, `CAN UPLOAD <0\|ms>`, `CAN POS <SINGLE\|MULTI>`, `CAN PRESET <2208\|STD>`, `CAN TIMEOUT <ms>`, `CAN FEEDBACK`, `CAN LOOPBACK` |
 
 ### Fault Code Table (`fault` field in binary telemetry & `STATUS`)
-`0=NONE, 1=CLOCK, 2=ADC_OFFSET, 3=ADC_TIMEOUT, 4=TIMING, 5=BUS_RANGE, 6=DRIVER_BKIN, 7=OVERCURRENT, 8=OVERTEMP, 9=ENC_LOSS, 10=ENC_CAL, 11=OVERSPEED, 12=SMO_LOCK`
+`0=NONE, 1=CLOCK, 2=ADC_OFFSET, 3=ADC_TIMEOUT, 4=TIMING, 5=BUS_RANGE, 6=DRIVER_BKIN, 7=OVERCURRENT, 8=OVERTEMP, 9=ENC_LOSS, 10=ENC_CAL, 11=OVERSPEED, 12=SMO_LOCK, 13=OVERPOWER`
 
 ### Async Auto Motor ID Events (`MOTORID`)
 - `EVENT ID_STEP M<1|2> step=<1..5> name=<RS|LS|PP|FLUX|DONE> rs=<ohm> ls_mh=<mH> pp=<n>`

@@ -31,12 +31,25 @@ def _parse_kv(line: str) -> Dict[str, str]:
 class TuningTab(QWidget):
     """Per-axis Motor Model, Feedback Source, Cascaded PID Tuning, Observer & Safety Limits."""
 
-    def __init__(self, send_cmd: Callable[[str], None], parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        send_cmd: Callable[[str], None],
+        on_toggle_hp: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self._send = send_cmd
+        self._on_toggle_hp = on_toggle_hp
+        self._hp_mode = False
         self._hard_iq_a = 2.0
         self._hard_v_v = 12.0
         self._hard_ocp_ma = 3500
+        self._hard_cal_a = 0.80
+        self._vbus_max_v = 28.0
+        self._t_derate_c = 85.0
+        self._t_trip_c = 85.0
+        self._p_axis_w = 45.0
+        self._p_total_w = 75.0
         self._id_dialog: Optional[MotorIdDialog] = None
         self._build_ui()
 
@@ -382,8 +395,22 @@ class TuningTab(QWidget):
         btn_l.setObjectName("PrimaryBtn")
         btn_l.clicked.connect(self._apply_limits)
         row.addWidget(btn_l)
+
+        self._btn_hp_card = QPushButton("⚡ 解锁高功率模式")
+        self._btn_hp_card.setObjectName("HpBtnOff")
+        self._btn_hp_card.setToolTip("弹出安全边界确认对话框，解锁至 Iq≤7.0A / OCP≤7800mA / 单轴135W / 95°C停机")
+        if self._on_toggle_hp is not None:
+            self._btn_hp_card.clicked.connect(self._on_toggle_hp)
+        row.addWidget(self._btn_hp_card)
         row.addStretch(1)
         lay.addLayout(row)
+
+        self._lbl_env_detail = QLabel(
+            "当前包络 [标准]: Iq≤2.00A · OCP≤3500mA · 功率≤45W/轴(净75W) · Vbus≤28.0V · 过温 85.0°C"
+        )
+        self._lbl_env_detail.setProperty("class", "Muted")
+        self._lbl_env_detail.setWordWrap(True)
+        lay.addWidget(self._lbl_env_detail)
         return f
 
     def _build_encoder_observer_card(self) -> QFrame:
@@ -548,8 +575,73 @@ class TuningTab(QWidget):
         return f
 
     def _read_all_ram(self) -> None:
+        self._send("BOARD")
+        self._send("HPMODE")
         self._send("PARAMS ALL")
         self._send("PWMCFG")
+
+    def set_hp_mode_visual(self, enabled: bool) -> None:
+        self._hp_mode = bool(enabled)
+        if self._hp_mode:
+            self._btn_hp_card.setText("🔥 关闭高功率模式（回标准）")
+            self._btn_hp_card.setObjectName("HpBtnOn")
+        else:
+            self._btn_hp_card.setText("⚡ 解锁高功率模式")
+            self._btn_hp_card.setObjectName("HpBtnOff")
+        self._btn_hp_card.style().unpolish(self._btn_hp_card)
+        self._btn_hp_card.style().polish(self._btn_hp_card)
+        self._refresh_envelope_labels()
+
+    def _refresh_envelope_labels(self) -> None:
+        self._spn_ilim.setMaximum(self._hard_iq_a)
+        self._spn_vlim.setMaximum(self._hard_v_v)
+        self._spn_ocp.setMaximum(self._hard_ocp_ma)
+        self._spn_cala.setMaximum(self._hard_cal_a)
+        self._spn_smo_i.setMaximum(self._hard_cal_a)
+        tag = "🔥 高功率" if self._hp_mode else "标准"
+        self._lbl_hard.setText(
+            f"[{tag}] Iq≤{self._hard_iq_a:.2f}A · OCP≤{self._hard_ocp_ma}mA · "
+            f"P≤{self._p_axis_w:.0f}W/{self._p_total_w:.0f}W · T≤{self._t_trip_c:.0f}°C"
+        )
+        cls = "PillHpOn" if self._hp_mode else "Pill"
+        if self._lbl_hard.property("class") != cls:
+            self._lbl_hard.setProperty("class", cls)
+            self._lbl_hard.style().unpolish(self._lbl_hard)
+            self._lbl_hard.style().polish(self._lbl_hard)
+        derate_txt = f"{self._t_derate_c:.0f}°C软降额 / " if self._hp_mode else ""
+        self._lbl_env_detail.setText(
+            f"当前包络 [{tag}]: Iq≤{self._hard_iq_a:.2f}A · Vdq≤{self._hard_v_v:.1f}V · "
+            f"OCP≤{self._hard_ocp_ma}mA · 功率≤{self._p_axis_w:.0f}W/轴(净{self._p_total_w:.0f}W) · "
+            f"Vbus≤{self._vbus_max_v:.1f}V · {derate_txt}{self._t_trip_c:.0f}°C硬停机"
+        )
+
+    def _apply_envelope_kv(self, kv: Dict[str, str]) -> None:
+        try:
+            if "en" in kv:
+                self._hp_mode = kv["en"] == "1"
+            elif "hp" in kv:
+                self._hp_mode = kv["hp"] == "1"
+            if "hard_iq" in kv:
+                self._hard_iq_a = float(kv["hard_iq"].rstrip("A"))
+            if "hard_v" in kv:
+                self._hard_v_v = float(kv["hard_v"].rstrip("V"))
+            if "hard_ocp" in kv:
+                self._hard_ocp_ma = int(kv["hard_ocp"].rstrip("mA"))
+            if "hard_cal" in kv:
+                self._hard_cal_a = float(kv["hard_cal"].rstrip("A"))
+            if "vbus_max" in kv:
+                self._vbus_max_v = float(kv["vbus_max"].rstrip("V"))
+            if "t_derate" in kv:
+                self._t_derate_c = float(kv["t_derate"].rstrip("C"))
+            if "t_trip" in kv:
+                self._t_trip_c = float(kv["t_trip"].rstrip("C"))
+            if "p_axis" in kv:
+                self._p_axis_w = float(kv["p_axis"].rstrip("W"))
+            if "p_total" in kv:
+                self._p_total_w = float(kv["p_total"].rstrip("W"))
+            self.set_hp_mode_visual(self._hp_mode)
+        except ValueError:
+            pass
 
     def _apply_pwmcfg(self) -> None:
         self._send(f"PWMCFG {self._spn_pwm_hz.value()} {self._spn_hw_dt.value()}")
@@ -687,21 +779,13 @@ class TuningTab(QWidget):
             except ValueError:
                 pass
             return
+        if line.startswith("HPMODE ") or line.startswith("OK HPMODE "):
+            self._apply_envelope_kv(_parse_kv(line))
+            return
         if line.startswith("BOARD "):
             kv = _parse_kv(line)
             if "hard_iq" in kv:
-                try:
-                    self._hard_iq_a = float(kv["hard_iq"].rstrip("A"))
-                    self._hard_v_v = float(kv.get("hard_v", "12.0V").rstrip("V"))
-                    self._hard_ocp_ma = int(kv.get("hard_ocp", "3500mA").rstrip("mA"))
-                    self._spn_ilim.setMaximum(self._hard_iq_a)
-                    self._spn_vlim.setMaximum(self._hard_v_v)
-                    self._spn_ocp.setMaximum(self._hard_ocp_ma)
-                    self._lbl_hard.setText(
-                        f"固件安全上限: Iq ≤ {self._hard_iq_a:.2f}A · Vdq ≤ {self._hard_v_v:.1f}V · OCP ≤ {self._hard_ocp_ma}mA"
-                    )
-                except ValueError:
-                    pass
+                self._apply_envelope_kv(kv)
         elif line.startswith("PARAMS "):
             parts = line.split()
             if len(parts) < 3:
