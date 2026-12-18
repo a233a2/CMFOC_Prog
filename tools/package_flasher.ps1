@@ -43,28 +43,49 @@ if (Test-Path -LiteralPath (Join-Path $openocdRoot 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $openocdRoot 'README.md') -Destination (Join-Path $stageOcd 'OPENOCD_README.md') -Force
 }
 
-Write-Host "Packaging $name.exe (with bundled OpenOCD + GD32F527RM cfg) via PyInstaller..."
-& $py -m PyInstaller `
-    --noconfirm `
-    --clean `
-    --onefile `
-    --windowed `
-    --name $name `
-    --paths $flasherDir `
-    --distpath $dist `
-    --workpath $work `
-    --specpath $work `
-    --add-data "$stageOcd;bundled_openocd" `
-    --add-data "$targetCfg;config" `
-    --add-data "$iconSvg;ui" `
-    --hidden-import PySide6.QtSvg `
-    --exclude-module tkinter `
-    --exclude-module matplotlib `
-    --exclude-module scipy `
-    --exclude-module numpy `
-    --exclude-module pyqtgraph `
-    --exclude-module serial `
-    $entry
+# Query Python's own base prefix & DLLs directory and isolate PATH so PyInstaller
+# never pulls incompatible libssl/libcrypto/CRT DLLs from MySQL, TeXLive, etc.
+$pyBase = (& $py -c "import sys; print(sys.base_prefix)").Trim()
+$pyDlls = Join-Path $pyBase 'DLLs'
+$venvScripts = Join-Path $root 'host\.venv\Scripts'
+$origPath = $env:PATH
+$env:PATH = "$venvScripts;$pyDlls;$pyBase;$env:SystemRoot\System32;$env:SystemRoot"
+
+$extraBinArgs = @()
+foreach ($dllName in @('libssl-3-x64.dll', 'libcrypto-3-x64.dll')) {
+    $dllPath = Join-Path $pyDlls $dllName
+    if (Test-Path -LiteralPath $dllPath) {
+        $extraBinArgs += @('--add-binary', "$dllPath;.")
+    }
+}
+
+Write-Host "Packaging $name.exe (with bundled OpenOCD + GD32F527RM cfg, clean Python DLL PATH) via PyInstaller..."
+try {
+    & $py -m PyInstaller `
+        --noconfirm `
+        --clean `
+        --onefile `
+        --windowed `
+        --name $name `
+        --paths $flasherDir `
+        --distpath $dist `
+        --workpath $work `
+        --specpath $work `
+        @extraBinArgs `
+        --add-data "$stageOcd;bundled_openocd" `
+        --add-data "$targetCfg;config" `
+        --add-data "$iconSvg;ui" `
+        --hidden-import PySide6.QtSvg `
+        --exclude-module tkinter `
+        --exclude-module matplotlib `
+        --exclude-module scipy `
+        --exclude-module numpy `
+        --exclude-module pyqtgraph `
+        --exclude-module serial `
+        $entry
+} finally {
+    $env:PATH = $origPath
+}
 
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
