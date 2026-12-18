@@ -61,7 +61,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\host\run_studio.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package_studio.ps1
 ```
 
-### 3. Automated Tests & Bench Verification
+### 3. CMFOC Firmware Flasher (DAPLink Online/Offline GUI)
+
+Standalone PySide6 flasher in [`flasher/`](flasher/) supporting **GitHub auto-sync** for both **CMFOC_Prog (Official Servo)** and **CMFOC_XCP_Simulink (Research XCP)** releases, one-click latest firmware flashing, version picker, SHA256 verification, and offline drag-and-drop `.hex/.bin/.elf` flashing with bundled OpenOCD:
+
+```powershell
+# Run from source
+powershell -NoProfile -ExecutionPolicy Bypass -File .\flasher\run_flasher.ps1
+
+# Build standalone Windows executable with bundled OpenOCD (dist/CMFOC_Flasher_v1.0.0.exe)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package_flasher.ps1 -Version 1.0.0
+```
+
+### 4. Automated Tests & Bench Verification
 
 ```powershell
 # Offline unit tests (protocol framing, CRC16, CAN codecs, step analyzer, Phase 4 SMO/sensor bitfields)
