@@ -15,10 +15,10 @@
   ];
 
   const DRIVE_CFG = {
-    SPEED:  { title: '目标转速 (RPM)',   unit: 'RPM', low: 150,  high: 600,  hpHigh: 3000, step: 5,    jogStep: 10,   jogMin: 5,    jogDef: 40,   chipsLow: [-90, -45, 0, 45, 90],       chipsHigh: [-300, -150, 0, 150, 300],   jogChipsLow: [20, 40, 80, 150],       jogChipsHigh: [60, 150, 300, 600] },
-    TORQUE: { title: '目标力矩 Iq (A)', unit: 'A',   low: 0.25, high: 1.00, hpHigh: 6.00, step: 0.01, jogStep: 0.05, jogMin: 0.02, jogDef: 0.12, chipsLow: [-0.20, -0.10, 0, 0.10, 0.20], chipsHigh: [-0.60, -0.30, 0, 0.30, 0.60], jogChipsLow: [0.08, 0.12, 0.20, 0.25], jogChipsHigh: [0.20, 0.50, 1.00, 2.00] },
-    POS:    { title: '目标角度 (°)',     unit: '°',   low: 180,  high: 720,  hpHigh: 1440, step: 5,    jogStep: 15,   jogMin: 5,    jogDef: 45,   chipsLow: [-180, -90, 0, 90, 180],     chipsHigh: [-360, -180, 0, 180, 360],   jogChipsLow: [15, 45, 90, 180],       jogChipsHigh: [45, 90, 180, 360] },
-    OPEN:   { title: '开环转速 (RPM)',   unit: 'RPM', low: 60,   high: 180,  hpHigh: 300,  step: 5,    jogStep: 10,   jogMin: 5,    jogDef: 30,   chipsLow: [-60, -30, 0, 30, 60],       chipsHigh: [-120, -60, 0, 60, 120],     jogChipsLow: [15, 30, 60, 120],       jogChipsHigh: [30, 60, 120, 180] },
+    SPEED:  { title: '目标转速 (RPM)',   unit: 'RPM', low: 300,  high: 3000, hpHigh: 6000, absMax: 60000,  step: 10,   jogStep: 20,   jogMin: 5,    jogDef: 40,   chipsLow: [-150, -60, 0, 60, 150],       chipsHigh: [-1500, -600, 0, 600, 1500],  jogChipsLow: [30, 60, 150, 300],        jogChipsHigh: [150, 500, 1000, 2000] },
+    TORQUE: { title: '目标力矩 Iq (A)', unit: 'A',   low: 0.30, high: 1.50, hpHigh: 7.00, absMax: 7.00,   step: 0.01, jogStep: 0.05, jogMin: 0.02, jogDef: 0.12, chipsLow: [-0.20, -0.10, 0, 0.10, 0.20], chipsHigh: [-1.00, -0.50, 0, 0.50, 1.00], jogChipsLow: [0.08, 0.15, 0.25, 0.40], jogChipsHigh: [0.30, 0.80, 1.50, 3.00] },
+    POS:    { title: '目标角度 (°)',     unit: '°',   low: 360,  high: 3600, hpHigh: 7200, absMax: 360000, step: 5,    jogStep: 15,   jogMin: 5,    jogDef: 45,   chipsLow: [-180, -90, 0, 90, 180],     chipsHigh: [-720, -360, 0, 360, 720],    jogChipsLow: [15, 45, 90, 180],         jogChipsHigh: [90, 180, 360, 720] },
+    OPEN:   { title: '开环转速 (RPM)',   unit: 'RPM', low: 120,  high: 300,  hpHigh: 300,  absMax: 300,    step: 5,    jogStep: 10,   jogMin: 5,    jogDef: 30,   chipsLow: [-60, -30, 0, 30, 60],       chipsHigh: [-200, -100, 0, 100, 200],    jogChipsLow: [15, 30, 60, 120],         jogChipsHigh: [60, 120, 200, 300] },
   };
 
   function loadSavedJogVals() {
@@ -745,7 +745,14 @@
       if (mode === 'TORQUE') return Math.min(c.hpHigh, state.hardIqLim);
       return c.hpHigh;
     }
+    if (mode === 'TORQUE') return Math.min(c.high, state.hardIqLim);
     return c.high;
+  }
+
+  function getDriveAbsMax(mode) {
+    const c = DRIVE_CFG[mode];
+    if (mode === 'TORQUE') return state.hardIqLim;
+    return c.absMax;
   }
 
   function fmtJogNum(mode, val) {
@@ -755,7 +762,7 @@
   function setJogVal(val, persist) {
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
-    const maxLim = getDriveLimit(mode);
+    const maxLim = getDriveAbsMax(mode);
     let v = Number(val);
     if (!Number.isFinite(v) || v <= 0) v = c.jogDef;
     v = Math.max(c.jogMin, Math.min(maxLim, v));
@@ -779,18 +786,21 @@
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
     const lim = getDriveLimit(mode);
+    const absLim = getDriveAbsMax(mode);
     $('lblTargetTitle').textContent = c.title;
     $('lblTargetUnit').textContent = c.unit;
     $('sldTarget').min = String(-lim);
     $('sldTarget').max = String(lim);
     $('sldTarget').step = String(c.step);
     $('inpTarget').step = String(c.step);
+    $('inpTarget').min = String(-absLim);
+    $('inpTarget').max = String(absLim);
 
     let v = Number($('inpTarget').value);
     if (!Number.isFinite(v)) v = 0;
-    v = Math.max(-lim, Math.min(lim, v));
+    v = Math.max(-absLim, Math.min(absLim, v));
     $('inpTarget').value = String(v);
-    $('sldTarget').value = String(v);
+    $('sldTarget').value = String(Math.max(-lim, Math.min(lim, v)));
 
     $('rowOpenVq').classList.toggle('hidden', mode !== 'OPEN');
     setJogVal(state.jogVals[mode] || c.jogDef, false);
@@ -800,7 +810,7 @@
     const jBox = $('jogPresets');
     jBox.innerHTML = '';
     jChips.forEach((jv) => {
-      if (jv > lim + 1e-6) return;
+      if (jv > absLim + 1e-6) return;
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'chip';
@@ -813,13 +823,14 @@
     const box = $('driveChips');
     box.innerHTML = '';
     chips.forEach((val) => {
+      if (Math.abs(val) > absLim + 1e-6) return;
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'chip';
       b.textContent = (val > 0 ? '+' : '') + val;
       b.onclick = () => {
         $('inpTarget').value = String(val);
-        $('sldTarget').value = String(val);
+        $('sldTarget').value = String(Math.max(-lim, Math.min(lim, val)));
         applyDriveCommand(false);
       };
       box.appendChild(b);
@@ -849,11 +860,12 @@
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
     const lim = getDriveLimit(mode);
+    const absLim = getDriveAbsMax(mode);
     let val = Number($('inpTarget').value);
     if (!Number.isFinite(val)) val = 0;
-    val = Math.max(-lim, Math.min(lim, val));
+    val = Math.max(-absLim, Math.min(absLim, val));
     $('inpTarget').value = String(val);
-    $('sldTarget').value = String(val);
+    $('sldTarget').value = String(Math.max(-lim, Math.min(lim, val)));
 
     sendCmd(buildDriveBatch(ax, mode, val, forceStart));
     if (forceStart) {
@@ -866,10 +878,10 @@
     // automatically apply the safe low-speed test-drive target so the motor spins immediately.
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
-    const lim = getDriveLimit(mode);
+    const absLim = getDriveAbsMax(mode);
     let val = Number($('inpTarget').value);
     if (!Number.isFinite(val)) val = 0;
-    val = Math.max(-lim, Math.min(lim, val));
+    val = Math.max(-absLim, Math.min(absLim, val));
 
     let refIsZero = true;
     if (state.telem && state.telem.ax) {
