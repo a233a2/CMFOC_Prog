@@ -2,7 +2,7 @@
   'use strict';
 
   const STATES = ['CAL_ADC', 'READY', 'BOOT', 'ENC_CAL', 'RUN', 'FAULT', 'COG_CAL', 'FRIC_CAL', 'DT_CAL', 'STEP_CAP', 'MOTOR_ID'];
-  const FAULTS = ['NONE', 'CLOCK', 'ADC_OFF', 'ADC_TO', 'TIMING', 'BUS_RNG', 'BKIN', 'OCP', 'OVT', 'ENC_LOSS', 'ENC_CAL', 'OVERSPD', 'SMO_LCK'];
+  const FAULTS = ['NONE', 'CLOCK', 'ADC_OFF', 'ADC_TO', 'TIMING', 'BUS_RNG', 'BKIN', 'OCP', 'OVT', 'ENC_LOSS', 'ENC_CAL', 'OVERSPD', 'SMO_LCK', 'OVERPOWER'];
   const MODES  = ['OFF', 'OPEN', 'TORQUE', 'SPEED', 'POS', 'MIT'];
   const SENSORS = ['AS5600', 'SPI', 'ABZ', 'SMO'];
   const MID_WARN_LABELS = [
@@ -15,11 +15,30 @@
   ];
 
   const DRIVE_CFG = {
-    SPEED:  { title: '目标转速 (RPM)',   unit: 'RPM', low: 150, high: 450, step: 5,    jog: 40,  chipsLow: [-90, -45, 0, 45, 90],     chipsHigh: [-300, -150, 0, 150, 300] },
-    TORQUE: { title: '目标力矩 Iq (A)', unit: 'A',   low: 0.25, high: 0.60, step: 0.01, jog: 0.12, chipsLow: [-0.20, -0.10, 0, 0.10, 0.20], chipsHigh: [-0.45, -0.25, 0, 0.25, 0.45] },
-    POS:    { title: '目标角度 (°)',     unit: '°',   low: 180, high: 720, step: 5,    jog: 45,  chipsLow: [-180, -90, 0, 90, 180],   chipsHigh: [-360, -180, 0, 180, 360] },
-    OPEN:   { title: '开环转速 (RPM)',   unit: 'RPM', low: 60,  high: 180, step: 5,    jog: 30,  chipsLow: [-60, -30, 0, 30, 60],     chipsHigh: [-120, -60, 0, 60, 120] },
+    SPEED:  { title: '目标转速 (RPM)',   unit: 'RPM', low: 150,  high: 600,  hpHigh: 3000, step: 5,    jogStep: 10,   jogMin: 5,    jogDef: 40,   chipsLow: [-90, -45, 0, 45, 90],       chipsHigh: [-300, -150, 0, 150, 300],   jogChipsLow: [20, 40, 80, 150],       jogChipsHigh: [60, 150, 300, 600] },
+    TORQUE: { title: '目标力矩 Iq (A)', unit: 'A',   low: 0.25, high: 1.00, hpHigh: 6.00, step: 0.01, jogStep: 0.05, jogMin: 0.02, jogDef: 0.12, chipsLow: [-0.20, -0.10, 0, 0.10, 0.20], chipsHigh: [-0.60, -0.30, 0, 0.30, 0.60], jogChipsLow: [0.08, 0.12, 0.20, 0.25], jogChipsHigh: [0.20, 0.50, 1.00, 2.00] },
+    POS:    { title: '目标角度 (°)',     unit: '°',   low: 180,  high: 720,  hpHigh: 1440, step: 5,    jogStep: 15,   jogMin: 5,    jogDef: 45,   chipsLow: [-180, -90, 0, 90, 180],     chipsHigh: [-360, -180, 0, 180, 360],   jogChipsLow: [15, 45, 90, 180],       jogChipsHigh: [45, 90, 180, 360] },
+    OPEN:   { title: '开环转速 (RPM)',   unit: 'RPM', low: 60,   high: 180,  hpHigh: 300,  step: 5,    jogStep: 10,   jogMin: 5,    jogDef: 30,   chipsLow: [-60, -30, 0, 30, 60],       chipsHigh: [-120, -60, 0, 60, 120],     jogChipsLow: [15, 30, 60, 120],       jogChipsHigh: [30, 60, 120, 180] },
   };
+
+  function loadSavedJogVals() {
+    const def = { SPEED: 40, TORQUE: 0.12, POS: 45, OPEN: 30 };
+    try {
+      const raw = localStorage.getItem('cmfoc_jog_v1');
+      if (raw) {
+        const obj = JSON.parse(raw);
+        Object.keys(def).forEach((k) => {
+          const v = Number(obj[k]);
+          if (Number.isFinite(v) && v > 0) def[k] = v;
+        });
+      }
+    } catch (_) {}
+    return def;
+  }
+
+  function saveJogVals(vals) {
+    try { localStorage.setItem('cmfoc_jog_v1', JSON.stringify(vals)); } catch (_) {}
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -28,12 +47,29 @@
     wsReady: false,
     reconnectTimer: null,
     failsafeOn: true,
+    hwRev: 'CMFOC3.1',
+    hpMode: false,
+    thermalDerate: false,
+    hardIqLim: 2.0,
+    hardVLim: 12.0,
+    hardOcpMa: 3500,
+    hardCalA: 0.80,
+    vbusMaxV: 28.0,
+    tDerateC: 85.0,
+    tTripC: 85.0,
+    pAxisW: 45.0,
+    pTotalW: 75.0,
     driveAxis: '1',
     driveMode: 'SPEED',
     highRange: false,
+    jogVals: loadSavedJogVals(),
     tuneAxis: '1',
     params: { M1: {}, M2: {} },
-    comp: { M1: { fric_en: 0, dt_en: 0 }, M2: { fric_en: 0, dt_en: 0 } },
+    comp: {
+      M1: { cog_valid: 0, cog_gain: 1.0, cog_saved: 1.0, fric_en: 0, dt_en: 0 },
+      M2: { cog_valid: 0, cog_gain: 1.0, cog_saved: 1.0, fric_en: 0, dt_en: 0 },
+    },
+    sensorMode: { M1: 'UNKNOWN', M2: 'UNKNOWN' },
     telem: null,
     scopeCh: 'rpm',
     scopePaused: false,
@@ -41,7 +77,8 @@
     maxScopePts: 150,
     jogActive: false,
     jogAxis: null,
-    hardIqLim: 2.0,
+    savePending: false,
+    saveTimer: null,
     mid: {
       axis: '1',
       staticOnly: false,
@@ -203,6 +240,8 @@
     updateFailsafeBtn(h.fs !== 0);
 
     if (h.board) handleBoardLine(h.board);
+    if (h.pwmcfg) handlePwmCfgLine(h.pwmcfg);
+    if (h.hpmode) handleHpModeLine(h.hpmode);
     if (h.params_m1) handleParamsLine(h.params_m1);
     if (h.params_m2) handleParamsLine(h.params_m2);
     if (h.comp_m1) handleCompLine(h.comp_m1);
@@ -231,6 +270,10 @@
     } else if (line.startsWith('BOARD ')) {
       $('sysBoard').textContent = line;
       handleBoardLine(line);
+    } else if (line.startsWith('PWMCFG ') || line.startsWith('OK PWMCFG ')) {
+      handlePwmCfgLine(line);
+    } else if (line.startsWith('HPMODE ') || line.startsWith('OK HPMODE ')) {
+      handleHpModeLine(line);
     } else if (line.startsWith('PARAMS ')) {
       handleParamsLine(line);
     } else if (line.startsWith('COMP ')) {
@@ -238,25 +281,110 @@
     } else if (line.startsWith('M1 ') || line.startsWith('M2 ')) {
       handleStatusEncLine(line);
     } else if (line.startsWith('OK SAVE')) {
-      showToast('参数已保存到 Flash');
+      clearTimeout(state.saveTimer);
+      state.savePending = false;
+      showToast('✓ 参数与配置已成功写入 Flash');
     } else if (line.startsWith('OK MOTORID APPLIED')) {
       showToast('辨识参数已成功应用');
+    } else if (line.startsWith('OK MAXRPM')) {
+      showToast('最大转速限幅已更新');
     } else if (line.startsWith('ERR')) {
+      if (state.savePending) {
+        clearTimeout(state.saveTimer);
+        state.savePending = false;
+      }
       showToast(line);
     }
     handleMotorIdAscii(line);
   }
 
+  function refreshHpVisual() {
+    const on = state.hpMode;
+    const hudBtn = $('btnHpHud');
+    hudBtn.textContent = on ? '🔥 高功率' : '⚡ 标准';
+    hudBtn.classList.toggle('on', on);
+
+    const tuneBtn = $('btnHpTune');
+    tuneBtn.textContent = on ? '🔥 关闭高功率(回标准)' : '⚡ 解锁高功率模式';
+    tuneBtn.className = 'btn btn-sm ' + (on ? 'btn-hp-confirm' : '');
+
+    const tag = on ? '🔥 高功率' : '标准安全';
+    const derateTxt = on ? `${state.tDerateC.toFixed(0)}°C软降额 / ` : '';
+    const bar = $('lblHardLim');
+    bar.classList.toggle('hp', on);
+    bar.textContent =
+      `当前包络 [${tag}]: Iq≤${state.hardIqLim.toFixed(2)}A · Vdq≤${state.hardVLim.toFixed(1)}V · ` +
+      `OCP≤${state.hardOcpMa}mA · 功率≤${state.pAxisW.toFixed(0)}W/轴(净${state.pTotalW.toFixed(0)}W) · ` +
+      `Vbus≤${state.vbusMaxV.toFixed(1)}V · ${derateTxt}${state.tTripC.toFixed(0)}°C停机`;
+
+    $('tIlim').max = state.hardIqLim.toFixed(2);
+    $('tVlim').max = state.hardVLim.toFixed(1);
+    $('tOcp').max = String(state.hardOcpMa);
+    $('tCalA').max = state.hardCalA.toFixed(2);
+    refreshDriveUi();
+    refreshMidSetupUi();
+  }
+
+  function applyEnvelopeKv(kv) {
+    let changed = false;
+    const num = (s) => parseFloat(String(s || '').replace(/[A-Za-z°]+$/g, ''));
+    if (kv.en !== undefined) { state.hpMode = kv.en === '1'; changed = true; }
+    else if (kv.hp !== undefined) { state.hpMode = kv.hp === '1'; changed = true; }
+    if (kv.hard_iq) { const v = num(kv.hard_iq); if (Number.isFinite(v) && v > 0.3) { state.hardIqLim = v; changed = true; } }
+    if (kv.hard_v)  { const v = num(kv.hard_v);  if (Number.isFinite(v) && v > 2)   { state.hardVLim = v; changed = true; } }
+    if (kv.hard_ocp){ const v = parseInt(kv.hard_ocp, 10); if (Number.isFinite(v) && v >= 300) { state.hardOcpMa = v; changed = true; } }
+    if (kv.hard_cal){ const v = num(kv.hard_cal); if (Number.isFinite(v) && v > 0.2) { state.hardCalA = v; changed = true; } }
+    if (kv.vbus_max){ const v = num(kv.vbus_max); if (Number.isFinite(v) && v > 10)  { state.vbusMaxV = v; changed = true; } }
+    if (kv.t_derate){ const v = num(kv.t_derate); if (Number.isFinite(v)) { state.tDerateC = v; changed = true; } }
+    if (kv.t_trip)  { const v = num(kv.t_trip);   if (Number.isFinite(v)) { state.tTripC = v; changed = true; } }
+    if (kv.p_axis)  { const v = num(kv.p_axis);   if (Number.isFinite(v)) { state.pAxisW = v; changed = true; } }
+    if (kv.p_total) { const v = num(kv.p_total);  if (Number.isFinite(v)) { state.pTotalW = v; changed = true; } }
+    if (changed) refreshHpVisual();
+  }
+
   function handleBoardLine(line) {
     const kv = parseKv(line);
     if (kv.hw) {
+      state.hwRev = kv.hw;
       $('lblBoardTag').textContent = kv.hw;
     }
-    if (kv.hard_iq) {
-      const hiq = parseFloat(kv.hard_iq);
-      if (Number.isFinite(hiq) && hiq > 0.3) state.hardIqLim = hiq;
-      $('lblHardLim').textContent = `硬件安全上限: Iq ≤ ${kv.hard_iq} · Vdq ≤ ${kv.hard_v || '12.0V'} · OCP ≤ ${kv.hard_ocp || '3500mA'}`;
-      refreshMidSetupUi();
+    if (kv.pwm_hz && kv.dt_ns && $('lblPwmInfo').textContent.indexOf('TOP=') < 0) {
+      $('tPwmHz').value = kv.pwm_hz;
+      $('tHwDt').value = kv.dt_ns;
+      $('lblPwmInfo').textContent = `当前硬件: ${kv.pwm_hz} Hz · 硬件死区 ${kv.dt_ns} ns`;
+    }
+    applyEnvelopeKv(kv);
+  }
+
+  function handleHpModeLine(line) {
+    const kv = parseKv(line);
+    applyEnvelopeKv(kv);
+    if (line.startsWith('OK HPMODE ')) {
+      showToast(state.hpMode ? '🔥 高功率模式已解锁（冷启动自动恢复标准）' : '已切换回标准安全模式');
+    }
+  }
+
+  function handlePwmCfgLine(line) {
+    const kv = parseKv(line);
+    if (kv.min_hz && kv.max_hz) {
+      $('tPwmHz').min = kv.min_hz;
+      $('tPwmHz').max = kv.max_hz;
+    }
+    if (kv.min_dt && kv.max_dt) {
+      $('tHwDt').min = kv.min_dt;
+      $('tHwDt').max = kv.max_dt;
+    }
+    const hz = kv.pwm_hz || $('tPwmHz').value;
+    const dt = kv.dt_ns || $('tHwDt').value;
+    const dtAct = kv.dt_act_ns || dt;
+    const top = kv.top || '--';
+    const adc = kv.adc_mhz || '--';
+    $('tPwmHz').value = hz;
+    $('tHwDt').value = dt;
+    const dtTxt = dtAct === dt ? `${dtAct} ns` : `${dt}→${dtAct} ns`;
+    $('lblPwmInfo').textContent = `当前硬件: ${hz} Hz (TOP=${top}) · 死区 ${dtTxt} · ADC ${adc} MHz`;
+    if (line.startsWith('OK PWMCFG ')) {
+      showToast(`PWM 已更新: ${hz} Hz / ${dtTxt}（点保存写入 Flash）`);
     }
   }
 
@@ -274,6 +402,10 @@
     const ax = parts[1];
     if (ax !== 'M1' && ax !== 'M2') return;
     state.params[ax] = parseKv(line);
+    if (state.params[ax].sensor) {
+      state.sensorMode[ax] = state.params[ax].sensor;
+      refreshCompSwitchboard();
+    }
     const curTarget = state.tuneAxis === '2' ? 'M2' : 'M1';
     if (ax === curTarget) {
       fillTuneForm(state.params[ax]);
@@ -311,6 +443,7 @@
     setVal('tVlim', 'vlim');
     setVal('tOcp', 'ocp');
     setVal('tCalA', 'calA');
+    setVal('tMaxRpm', 'maxrpm');
     setVal('tSmoG', 'smo_g');
     setVal('tSmoI', 'smo_i');
     setVal('tSmoRpm', 'smo_rpm');
@@ -335,7 +468,14 @@
 
     const fEn = Number(kv.fric_en || 0) !== 0;
     const dEn = Number(kv.dt_en || 0) !== 0;
-    state.comp[ax] = { fric_en: fEn ? 1 : 0, dt_en: dEn ? 1 : 0 };
+    const prevSaved = state.comp[ax] ? state.comp[ax].cog_saved : 1.0;
+    state.comp[ax] = {
+      cog_valid: cogV ? 1 : 0,
+      cog_gain: cogG,
+      cog_saved: cogG > 0.05 ? cogG : prevSaved,
+      fric_en: fEn ? 1 : 0,
+      dt_en: dEn ? 1 : 0,
+    };
 
     $(ax === 'M1' ? 'calM1Fd' : 'calM2Fd').textContent =
       `${ax}: 摩擦=${fEn ? 'ON' : 'OFF'}(Ic=${kv.ic_ma || 0}mA, Bv=${kv.bv_ua || 0}µA/rpm) | ` +
@@ -343,6 +483,55 @@
 
     $(ax === 'M1' ? 'btnFricM1' : 'btnFricM2').textContent = `${ax} 摩擦: ${fEn ? 'ON' : 'OFF'}`;
     $(ax === 'M1' ? 'btnDtM1' : 'btnDtM2').textContent = `${ax} 死区: ${dEn ? 'ON' : 'OFF'}`;
+    refreshCompSwitchboard();
+  }
+
+  function refreshCompSwitchboard() {
+    const modeLabels = {
+      AS5600: 'AS5600 有感',
+      SPI: 'SPI 有感',
+      ABZ: 'ABZ 有感',
+      SENSORLESS: '无感 SMO',
+      UNKNOWN: '待识别',
+    };
+    ['M1', 'M2'].forEach((ax) => {
+      const m = state.sensorMode[ax] || 'UNKNOWN';
+      const isSmo = m === 'SENSORLESS';
+      const c = state.comp[ax] || { cog_valid: 0, cog_gain: 1.0, fric_en: 0, dt_en: 0 };
+      $(`sw${ax}Lbl`).textContent = `${ax} · ${modeLabels[m] || m}`;
+
+      const bCog = $(`sw${ax}Cog`);
+      const cogOn = c.cog_valid && c.cog_gain > 0.001 && !isSmo;
+      if (isSmo) {
+        bCog.disabled = true;
+        bCog.textContent = '抗齿槽: 无感不适用';
+        bCog.className = 'btn-sw na';
+      } else if (!c.cog_valid) {
+        bCog.disabled = true;
+        bCog.textContent = '抗齿槽: 未标定';
+        bCog.className = 'btn-sw na';
+      } else {
+        bCog.disabled = false;
+        bCog.textContent = cogOn ? `抗齿槽: 开 (${c.cog_gain.toFixed(2)})` : '抗齿槽: 关';
+        bCog.className = 'btn-sw' + (cogOn ? ' on' : '');
+      }
+
+      const bFric = $(`sw${ax}Fric`);
+      if (isSmo) {
+        bFric.disabled = true;
+        bFric.textContent = '摩擦: 无感不适用';
+        bFric.className = 'btn-sw na';
+      } else {
+        bFric.disabled = false;
+        bFric.textContent = c.fric_en ? '摩擦: 开' : '摩擦: 关';
+        bFric.className = 'btn-sw' + (c.fric_en ? ' on' : '');
+      }
+
+      const bDt = $(`sw${ax}Dt`);
+      bDt.disabled = false;
+      bDt.textContent = c.dt_en ? '死区: 开' : '死区: 关';
+      bDt.className = 'btn-sw' + (c.dt_en ? ' on' : '');
+    });
   }
 
   /* ---------------- Telemetry Update & Scope Rendering ---------------- */
@@ -375,6 +564,9 @@
     const iqr = a.iqr * 0.001;
     const pos = a.pos * 0.01;
     const vq = a.vq * 0.001;
+    const vd = a.vd * 0.001;
+    const id = a.id * 0.001;
+    const pW = 1.5 * (vd * id + vq * iq);
     const duty = Math.round(a.du * 0.1);
     const isr = a.isr * 0.1;
 
@@ -382,7 +574,7 @@
     $(p + 'RpmR').textContent = rpmr.toFixed(1);
     $(p + 'Iq').textContent = `${fmtSigned(iq, 3)} / ${iqr.toFixed(2)} A`;
     $(p + 'Pos').textContent = `${pos.toFixed(1)}°`;
-    $(p + 'Vq').textContent = `${vq.toFixed(2)}V · ${duty}%`;
+    $(p + 'Vq').textContent = `${vq.toFixed(2)}V · ${duty}% · ${pW.toFixed(1)}W`;
 
     const elFlt = $(p + 'Flt');
     elFlt.textContent = a.flt === 0 ? `${isr.toFixed(1)}µs · OK` : `⚠ ${fltName}`;
@@ -403,9 +595,40 @@
     $('valTemp').textContent = `${(t.t1 * 0.1).toFixed(1)} / ${(t.t2 * 0.1).toFixed(1)} °C`;
     $('valRx').textContent = `${t.rx} / ${t.err}`;
 
+    const bf = t.bf || 0;
+    const hpLive = (bf & 0x20) !== 0;
+    const derateLive = (bf & 0x40) !== 0;
+    if (hpLive !== state.hpMode) {
+      state.hpMode = hpLive;
+      refreshHpVisual();
+      sendCmd('HPMODE');
+    }
+    if (derateLive !== state.thermalDerate) {
+      state.thermalDerate = derateLive;
+      $('bannerDerate').classList.toggle('hidden', !derateLive);
+    }
+
     if (t.ax && t.ax.length === 2) {
-      renderAxis(0, t.ax[0]);
-      renderAxis(1, t.ax[1]);
+      const a0 = t.ax[0], a1 = t.ax[1];
+      const p1 = 1.5e-6 * (a0.vd * a0.id + a0.vq * a0.iq);
+      const p2 = 1.5e-6 * (a1.vd * a1.id + a1.vq * a1.iq);
+      const pNet = p1 + p2;
+      const elPwr = $('valPwr');
+      elPwr.textContent = `${pNet.toFixed(1)} W`;
+      elPwr.classList.toggle('hp-hot', Math.abs(pNet) > 40);
+
+      const s1 = SENSORS[(a0.f >> 4) & 3];
+      const s2 = SENSORS[(a1.f >> 4) & 3];
+      const m1 = s1 === 'SMO' ? 'SENSORLESS' : (s1 || 'UNKNOWN');
+      const m2 = s2 === 'SMO' ? 'SENSORLESS' : (s2 || 'UNKNOWN');
+      if (m1 !== state.sensorMode.M1 || m2 !== state.sensorMode.M2) {
+        state.sensorMode.M1 = m1;
+        state.sensorMode.M2 = m2;
+        refreshCompSwitchboard();
+      }
+
+      renderAxis(0, a0);
+      renderAxis(1, a1);
       updateMidFromTelem(t.ax);
 
       if (!state.scopePaused) {
@@ -513,11 +736,49 @@
     ctx.fillText(ymin.toFixed(ch === 'iq' ? 2 : 1), 5, h - 3);
   }
 
-  /* ---------------- Low-Speed Test Drive Controls ---------------- */
+  /* ---------------- Low-Speed Test Drive & Adjustable Jog ---------------- */
+
+  function getDriveLimit(mode) {
+    const c = DRIVE_CFG[mode];
+    if (!state.highRange) return c.low;
+    if (state.hpMode) {
+      if (mode === 'TORQUE') return Math.min(c.hpHigh, state.hardIqLim);
+      return c.hpHigh;
+    }
+    return c.high;
+  }
+
+  function fmtJogNum(mode, val) {
+    return mode === 'TORQUE' ? val.toFixed(2) : String(Math.round(val));
+  }
+
+  function setJogVal(val, persist) {
+    const mode = state.driveMode;
+    const c = DRIVE_CFG[mode];
+    const maxLim = getDriveLimit(mode);
+    let v = Number(val);
+    if (!Number.isFinite(v) || v <= 0) v = c.jogDef;
+    v = Math.max(c.jogMin, Math.min(maxLim, v));
+    if (mode === 'TORQUE') v = Math.round(v * 100) / 100;
+    else v = Math.round(v);
+    state.jogVals[mode] = v;
+    if (persist) saveJogVals(state.jogVals);
+
+    const s = fmtJogNum(mode, v);
+    $('inpJogVal').value = s;
+    $('inpJogVal').min = String(c.jogMin);
+    $('inpJogVal').max = String(maxLim);
+    $('inpJogVal').step = String(c.jogStep);
+    $('lblJogUnit').textContent = c.unit;
+    $('lblJogSpeed').textContent = `点动量: ±${s} ${c.unit}`;
+    $('btnJogNeg').textContent = `◀ 反转 -${s} ${c.unit}`;
+    $('btnJogPos').textContent = `正转 +${s} ${c.unit} ▶`;
+  }
 
   function refreshDriveUi() {
-    const c = DRIVE_CFG[state.driveMode];
-    const lim = state.highRange ? c.high : c.low;
+    const mode = state.driveMode;
+    const c = DRIVE_CFG[mode];
+    const lim = getDriveLimit(mode);
     $('lblTargetTitle').textContent = c.title;
     $('lblTargetUnit').textContent = c.unit;
     $('sldTarget').min = String(-lim);
@@ -531,14 +792,29 @@
     $('inpTarget').value = String(v);
     $('sldTarget').value = String(v);
 
-    $('rowOpenVq').classList.toggle('hidden', state.driveMode !== 'OPEN');
-    $('lblJogSpeed').textContent = `点动量: ±${c.jog} ${c.unit}`;
+    $('rowOpenVq').classList.toggle('hidden', mode !== 'OPEN');
+    setJogVal(state.jogVals[mode] || c.jogDef, false);
+
+    // Adjustable jog preset chips
+    const jChips = state.highRange ? c.jogChipsHigh : c.jogChipsLow;
+    const jBox = $('jogPresets');
+    jBox.innerHTML = '';
+    jChips.forEach((jv) => {
+      if (jv > lim + 1e-6) return;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip';
+      b.textContent = fmtJogNum(mode, jv);
+      b.onclick = () => setJogVal(jv, true);
+      jBox.appendChild(b);
+    });
 
     const chips = state.highRange ? c.chipsHigh : c.chipsLow;
     const box = $('driveChips');
     box.innerHTML = '';
     chips.forEach((val) => {
       const b = document.createElement('button');
+      b.type = 'button';
       b.className = 'chip';
       b.textContent = (val > 0 ? '+' : '') + val;
       b.onclick = () => {
@@ -559,7 +835,7 @@
     } else if (mode === 'POS') {
       cmds.push(`POS ${ax} ${val.toFixed(1)}`);
     } else if (mode === 'OPEN') {
-      const vq = Math.max(0.4, Math.min(5.0, Number($('inpOpenVq').value) || 1.5));
+      const vq = Math.max(0.4, Math.min(6.0, Number($('inpOpenVq').value) || 1.5));
       cmds.push(`OPEN ${ax} ${vq.toFixed(2)} ${val.toFixed(1)}`);
     }
     if (forceStart) {
@@ -572,7 +848,7 @@
     const ax = axisOverride || state.driveAxis;
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
-    const lim = state.highRange ? c.high : c.low;
+    const lim = getDriveLimit(mode);
     let val = Number($('inpTarget').value);
     if (!Number.isFinite(val)) val = 0;
     val = Math.max(-lim, Math.min(lim, val));
@@ -590,7 +866,7 @@
     // automatically apply the safe low-speed test-drive target so the motor spins immediately.
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
-    const lim = state.highRange ? c.high : c.low;
+    const lim = getDriveLimit(mode);
     let val = Number($('inpTarget').value);
     if (!Number.isFinite(val)) val = 0;
     val = Math.max(-lim, Math.min(lim, val));
@@ -622,16 +898,26 @@
     const ax = state.driveAxis;
     const mode = state.driveMode;
     const c = DRIVE_CFG[mode];
-    const val = sign * c.jog;
+    const jogMag = state.jogVals[mode] || c.jogDef;
+    const val = sign * jogMag;
 
     state.jogActive = true;
     state.jogAxis = ax;
     btn.classList.add('holding');
 
     if (mode === 'POS') {
-      sendCmd(`MODE ${ax} SPEED;RPM ${ax} ${(sign * 35).toFixed(1)};START ${ax}`);
+      const tAx = state.telem && state.telem.valid && state.telem.ax ? state.telem.ax : null;
+      if (ax === 'ALL') {
+        const p1 = (tAx ? tAx[0].pos * 0.01 : 0) + val;
+        const p2 = (tAx ? tAx[1].pos * 0.01 : 0) + val;
+        sendCmd(`MODE ALL POS;POS 1 ${p1.toFixed(1)};POS 2 ${p2.toFixed(1)};START ALL`);
+      } else {
+        const idx = ax === '2' ? 1 : 0;
+        const p = (tAx ? tAx[idx].pos * 0.01 : 0) + val;
+        sendCmd(`MODE ${ax} POS;POS ${ax} ${p.toFixed(1)};START ${ax}`);
+      }
     } else if (mode === 'OPEN') {
-      const vq = Math.max(0.4, Math.min(4.0, Number($('inpOpenVq').value) || 1.5));
+      const vq = Math.max(0.4, Math.min(6.0, Number($('inpOpenVq').value) || 1.5));
       sendCmd(`MODE ${ax} OPEN;OPEN ${ax} ${vq.toFixed(2)} ${val.toFixed(1)};START ${ax}`);
     } else if (mode === 'TORQUE') {
       sendCmd(`MODE ${ax} TORQUE;IQ ${ax} ${val.toFixed(3)};START ${ax}`);
@@ -650,11 +936,53 @@
     sendCmd(`STOP ${ax}`);
   }
 
+  function triggerVerifiedSave() {
+    state.savePending = true;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(() => {
+      if (state.savePending) {
+        state.savePending = false;
+        showToast('⚠ Flash 保存超时，请检查串口状态或停机后重试');
+      }
+    }, 3000);
+    sendCmd('SAVE');
+  }
+
+  function onToggleHpMode() {
+    if (state.hpMode) {
+      if (!confirm('确认关闭高功率模式并恢复标准安全限幅？\n（需双轴处于停机状态）')) return;
+      sendCmd('HPMODE 0');
+      setTimeout(() => sendCmd('BOARD;HPMODE;PARAMS ALL'), 120);
+      return;
+    }
+    $('hpModalTitle').textContent = `🔥 即将解锁【高功率模式 (HPMODE 1)】 · ${state.hwRev}`;
+    $('chkHp1').checked = false;
+    $('chkHp2').checked = false;
+    $('chkHp3').checked = false;
+    $('chkHpPreset').checked = true;
+    $('btnHpConfirm').disabled = true;
+    $('hpModal').classList.remove('hidden');
+  }
+
+  function syncHpConfirmBtn() {
+    $('btnHpConfirm').disabled = !($('chkHp1').checked && $('chkHp2').checked && $('chkHp3').checked);
+  }
+
+  function confirmHpUnlock() {
+    const applyPreset = $('chkHpPreset').checked;
+    $('hpModal').classList.add('hidden');
+    sendCmd('HPMODE 1');
+    if (applyPreset) {
+      setTimeout(() => sendCmd('LIMIT ALL 6.00 12.5 7500'), 100);
+    }
+    setTimeout(() => sendCmd('BOARD;HPMODE;PARAMS ALL'), 240);
+  }
+
   function switchTab(tab) {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.tab-page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + tab));
     if (tab === 'drive') drawScope();
-    if (tab === 'tune') sendCmd('PARAMS ALL');
+    if (tab === 'tune') sendCmd('BOARD;HPMODE;PARAMS ALL;PWMCFG');
     if (tab === 'cal') sendCmd('STATUS;PARAMS ALL;COMP ALL');
   }
 
@@ -1075,14 +1403,25 @@
     document.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-cmd]');
       if (!btn) return;
-      sendCmd(btn.dataset.cmd);
+      if (btn.dataset.cmd === 'SAVE') {
+        triggerVerifiedSave();
+      } else {
+        sendCmd(btn.dataset.cmd);
+      }
     });
 
     $('btnSync').onclick = () => {
-      sendCmd('VERSION;BOARD;STATUS;PARAMS ALL;COMP ALL');
-      setTimeout(loadInitialStatus, 300);
+      sendCmd('VERSION;BOARD;PWMCFG;HPMODE;STATUS;PARAMS ALL;COMP ALL');
+      setTimeout(loadInitialStatus, 350);
       showToast('正在同步板卡状态与参数...');
     };
+    $('btnHpHud').onclick = onToggleHpMode;
+    $('btnHpTune').onclick = onToggleHpMode;
+    $('chkHp1').onchange = syncHpConfirmBtn;
+    $('chkHp2').onchange = syncHpConfirmBtn;
+    $('chkHp3').onchange = syncHpConfirmBtn;
+    $('btnHpCancel').onclick = () => $('hpModal').classList.add('hidden');
+    $('btnHpConfirm').onclick = confirmHpUnlock;
     $('btnEstop').onclick = emergencyStop;
     $('btnFailsafe').onclick = () => {
       const next = !state.failsafeOn;
@@ -1119,6 +1458,17 @@
       $('inpTarget').value = '0';
       $('sldTarget').value = '0';
       applyDriveCommand(false);
+    };
+
+    // Adjustable Hold-to-Jog stepper & input
+    $('inpJogVal').onchange = () => setJogVal($('inpJogVal').value, true);
+    $('btnJogDec').onclick = () => {
+      const c = DRIVE_CFG[state.driveMode];
+      setJogVal((state.jogVals[state.driveMode] || c.jogDef) - c.jogStep, true);
+    };
+    $('btnJogInc').onclick = () => {
+      const c = DRIVE_CFG[state.driveMode];
+      setJogVal((state.jogVals[state.driveMode] || c.jogDef) + c.jogStep, true);
     };
 
     // Hold-to-jog touch + mouse handlers (immune to mobile long-press/scroll pointercancel)
@@ -1200,8 +1550,40 @@
     $('btnApplyObs').onclick = () => {
       sendCmd(`TUNE ${state.tuneAxis} OBS ${$('tPllBw').value} ${$('tLpf').value} ${$('tLag').value}`);
     };
+    const setMaxRpmChip = (v) => { $('tMaxRpm').value = String(v); };
+    $('chipMaxRpm0').onclick = () => setMaxRpmChip(0);
+    $('chipMaxRpm500').onclick = () => setMaxRpmChip(500);
+    $('chipMaxRpm1500').onclick = () => setMaxRpmChip(1500);
+    $('chipMaxRpm3000').onclick = () => setMaxRpmChip(3000);
     $('btnApplyLim').onclick = () => {
-      sendCmd(`LIMIT ${state.tuneAxis} ${$('tIlim').value} ${$('tVlim').value} ${$('tOcp').value} ${$('tCalA').value}`);
+      let mr = parseInt($('tMaxRpm').value || '0', 10);
+      if (!Number.isFinite(mr) || mr < 0) mr = 0;
+      if (mr > 0 && mr < 60) { mr = 60; $('tMaxRpm').value = '60'; }
+      sendCmd(`LIMIT ${state.tuneAxis} ${$('tIlim').value} ${$('tVlim').value} ${$('tOcp').value} ${$('tCalA').value} ${mr}`);
+      setTimeout(() => sendCmd('PARAMS ALL'), 120);
+    };
+    $('btnApplyMaxRpm').onclick = () => {
+      let mr = parseInt($('tMaxRpm').value || '0', 10);
+      if (!Number.isFinite(mr) || mr < 0) mr = 0;
+      if (mr > 0 && mr < 60) { mr = 60; $('tMaxRpm').value = '60'; }
+      sendCmd(`MAXRPM ${state.tuneAxis} ${mr}`);
+      setTimeout(() => sendCmd('PARAMS ALL'), 120);
+    };
+    // PWM Frequency & Hardware Deadtime (PWMCFG)
+    $('chipPwm16').onclick = () => { $('tPwmHz').value = '16000'; };
+    $('chipPwm20').onclick = () => { $('tPwmHz').value = '20000'; };
+    $('chipPwm25').onclick = () => { $('tPwmHz').value = '25000'; };
+    $('chipPwm30').onclick = () => { $('tPwmHz').value = '30000'; };
+    $('chipDt300').onclick = () => { $('tHwDt').value = '300'; };
+    $('chipDt500').onclick = () => { $('tHwDt').value = '500'; };
+    $('chipDt800').onclick = () => { $('tHwDt').value = '800'; };
+    $('btnApplyPwm').onclick = () => {
+      sendCmd(`PWMCFG ${$('tPwmHz').value} ${$('tHwDt').value};VERSION;BOARD`);
+    };
+    $('btnResetPwm').onclick = () => {
+      $('tPwmHz').value = '20000';
+      $('tHwDt').value = '500';
+      sendCmd('PWMCFG 20000 500;VERSION;BOARD');
     };
     $('btnApplySmo').onclick = () => {
       sendCmd(`SMO ${state.tuneAxis} ${$('tSmoG').value} ${$('tSmoI').value} ${$('tSmoRpm').value} ${$('tSmoPll').value}`);
@@ -1212,7 +1594,7 @@
     $('btnDefaults').onclick = () => {
       if (!confirm(`确认将 ${state.tuneAxis === 'ALL' ? '双路' : 'M' + state.tuneAxis} 参数恢复为固件默认？`)) return;
       sendCmd(`DEFAULTS ${state.tuneAxis}`);
-      setTimeout(() => sendCmd('PARAMS ALL'), 150);
+      setTimeout(() => sendCmd('PARAMS ALL;PWMCFG'), 150);
     };
 
     // Motor Auto-ID Wizard
@@ -1252,6 +1634,39 @@
     $('btnMidRedo').onclick = resetMidToSetup;
     $('btnMidApplyRam').onclick = () => applyMidResult(false);
     $('btnMidApplySave').onclick = () => applyMidResult(true);
+
+    // 3-Compensation Master Switchboard
+    const bindCompAxis = (axNum) => {
+      const key = 'M' + axNum;
+      $(`sw${key}Cog`).onclick = () => {
+        const c = state.comp[key];
+        const isOn = c.cog_valid && c.cog_gain > 0.001;
+        if (isOn) {
+          c.cog_saved = c.cog_gain > 0.05 ? c.cog_gain : c.cog_saved;
+          sendCmd(`COGGAIN ${axNum} 0.00`);
+        } else {
+          const g = c.cog_saved > 0.05 ? c.cog_saved : 1.0;
+          sendCmd(`COGGAIN ${axNum} ${g.toFixed(2)}`);
+        }
+        setTimeout(() => sendCmd('COMP ALL'), 100);
+      };
+      $(`sw${key}Fric`).onclick = () => {
+        sendCmd(`FRIC ${axNum} ${state.comp[key].fric_en ? 'OFF' : 'ON'}`);
+        setTimeout(() => sendCmd('COMP ALL'), 100);
+      };
+      $(`sw${key}Dt`).onclick = () => {
+        sendCmd(`DT ${axNum} ${state.comp[key].dt_en ? 'OFF' : 'ON'}`);
+        setTimeout(() => sendCmd('COMP ALL'), 100);
+      };
+      $(`sw${key}AllOff`).onclick = () => {
+        const c = state.comp[key];
+        if (c.cog_gain > 0.05) c.cog_saved = c.cog_gain;
+        sendCmd(`COGGAIN ${axNum} 0.00;FRIC ${axNum} OFF;DT ${axNum} OFF`);
+        setTimeout(() => sendCmd('COMP ALL'), 120);
+      };
+    };
+    bindCompAxis(1);
+    bindCompAxis(2);
 
     // Calibration & Compensation tab
     $('btnRefreshComp').onclick = () => { sendCmd('STATUS;PARAMS ALL;COMP ALL'); };
@@ -1298,6 +1713,8 @@
   }
 
   refreshDriveUi();
+  refreshHpVisual();
+  refreshCompSwitchboard();
   refreshMidSetupUi();
   initEvents();
   loadInitialStatus();

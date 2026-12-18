@@ -30,7 +30,7 @@ static const char *fault_name(uint8_t f)
 {
     static const char *k[] = {
         "NONE", "CLOCK", "ADC_OFF", "ADC_TO", "TIMING", "BUS_RNG",
-        "BKIN", "OCP", "OVT", "ENC_LOSS", "ENC_CAL", "OVERSPD", "SMO_LCK"
+        "BKIN", "OCP", "OVT", "ENC_LOSS", "ENC_CAL", "OVERSPD", "SMO_LCK", "OVP_PWR"
     };
     return (f < sizeof(k) / sizeof(k[0])) ? k[f] : "?";
 }

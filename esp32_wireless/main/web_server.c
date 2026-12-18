@@ -58,11 +58,11 @@ static void ws_send_hello_work(void *arg)
     if (s_server == NULL || httpd_ws_get_fd_info(s_server, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
         return;
     }
-    char *hello = (char *)malloc(2400);
+    char *hello = (char *)malloc(4096);
     if (hello == NULL) {
         return;
     }
-    size_t hlen = cmfoc_build_hello_json(hello, 2400, wifi_ap_get_ssid(),
+    size_t hlen = cmfoc_build_hello_json(hello, 4096, wifi_ap_get_ssid(),
                                          wifi_ap_get_ip(), wifi_ap_get_sta_count(),
                                          wifi_ap_get_tx_power_qdbm());
     if (hlen > 0U) {
@@ -138,7 +138,7 @@ void web_server_broadcast_ascii(const char *line)
     if (line == NULL || s_server == NULL || s_ws_count <= 0) {
         return;
     }
-    char buf[512];
+    char buf[576];
     size_t len = cmfoc_build_line_json(buf, sizeof(buf), line);
     if (len > 0U) {
         queue_ws_broadcast(buf, len);
@@ -255,9 +255,9 @@ static esp_err_t http_404_error_handler(httpd_req_t *req, httpd_err_code_t err)
 
 static esp_err_t api_status_handler(httpd_req_t *req)
 {
-    char *buf = (char *)malloc(3072);
+    char *buf = (char *)malloc(5120);
     char *telem = (char *)malloc(768);
-    char *hello = (char *)malloc(2048);
+    char *hello = (char *)malloc(4096);
     if (buf == NULL || telem == NULL || hello == NULL) {
         free(buf);
         free(telem);
@@ -265,10 +265,10 @@ static esp_err_t api_status_handler(httpd_req_t *req)
         return httpd_resp_send_500(req);
     }
     (void)cmfoc_build_telem_json(telem, 768, (int)s_ws_count, wifi_ap_get_sta_count());
-    (void)cmfoc_build_hello_json(hello, 2048, wifi_ap_get_ssid(),
+    (void)cmfoc_build_hello_json(hello, 4096, wifi_ap_get_ssid(),
                                  wifi_ap_get_ip(), wifi_ap_get_sta_count(),
                                  wifi_ap_get_tx_power_qdbm());
-    int n = snprintf(buf, 3072, "{\"hello\":%s,\"telem\":%s}", hello, telem);
+    int n = snprintf(buf, 5120, "{\"hello\":%s,\"telem\":%s}", hello, telem);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t res = httpd_resp_send(req, buf, n);

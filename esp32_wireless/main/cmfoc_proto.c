@@ -17,7 +17,7 @@ static const char *TAG = "cmfoc_proto";
 
 #define CMFOC_RX_BUF_SIZE      4096
 #define CMFOC_TX_BUF_SIZE      1024
-#define CMFOC_ASCII_LINE_MAX   384
+#define CMFOC_ASCII_LINE_MAX   448
 #define CMFOC_LOG_RING_SIZE    16
 #define CMFOC_LINK_TIMEOUT_MS  2500
 #define CMFOC_FAILSAFE_MS      2000
@@ -55,10 +55,12 @@ typedef struct {
     bool                  pins_swapped;
 
     cmfoc_telem_payload_t telem;
-    char                  version[128];
-    char                  board[192];
-    char                  params_m1[320];
-    char                  params_m2[320];
+    char                  version[192];
+    char                  board[320];
+    char                  pwmcfg[224];
+    char                  hpmode[320];
+    char                  params_m1[420];
+    char                  params_m2[420];
     char                  comp_m1[256];
     char                  comp_m2[256];
     char                  status_m1[256];
@@ -150,6 +152,12 @@ static void record_ascii_line(const char *line)
     } else if (strncmp(line, "BOARD ", 6) == 0) {
         strncpy(s_ctx.board, line, sizeof(s_ctx.board) - 1U);
         s_ctx.board[sizeof(s_ctx.board) - 1U] = '\0';
+    } else if (strncmp(line, "PWMCFG ", 7) == 0 || strncmp(line, "OK PWMCFG ", 10) == 0) {
+        strncpy(s_ctx.pwmcfg, line, sizeof(s_ctx.pwmcfg) - 1U);
+        s_ctx.pwmcfg[sizeof(s_ctx.pwmcfg) - 1U] = '\0';
+    } else if (strncmp(line, "HPMODE ", 7) == 0 || strncmp(line, "OK HPMODE ", 10) == 0) {
+        strncpy(s_ctx.hpmode, line, sizeof(s_ctx.hpmode) - 1U);
+        s_ctx.hpmode[sizeof(s_ctx.hpmode) - 1U] = '\0';
     } else if (strncmp(line, "PARAMS M1 ", 10) == 0) {
         strncpy(s_ctx.params_m1, line, sizeof(s_ctx.params_m1) - 1U);
         s_ctx.params_m1[sizeof(s_ctx.params_m1) - 1U] = '\0';
@@ -336,6 +344,8 @@ static void run_initial_handshake(void)
     const char *cmds[] = {
         "VERSION",
         "BOARD",
+        "PWMCFG",
+        "HPMODE",
         "STATUS",
         "PARAMS ALL",
         "COMP ALL",
@@ -566,6 +576,10 @@ void cmfoc_request_sync(void)
     vTaskDelay(pdMS_TO_TICKS(25));
     cmfoc_send_cmd("BOARD");
     vTaskDelay(pdMS_TO_TICKS(25));
+    cmfoc_send_cmd("PWMCFG");
+    vTaskDelay(pdMS_TO_TICKS(25));
+    cmfoc_send_cmd("HPMODE");
+    vTaskDelay(pdMS_TO_TICKS(25));
     cmfoc_send_cmd("STATUS");
     vTaskDelay(pdMS_TO_TICKS(25));
     cmfoc_send_cmd("PARAMS ALL");
@@ -721,6 +735,8 @@ size_t cmfoc_build_hello_json(char *buf, size_t cap, const char *ssid, const cha
     } fields[] = {
         { "version",   s_ctx.version },
         { "board",     s_ctx.board },
+        { "pwmcfg",    s_ctx.pwmcfg },
+        { "hpmode",    s_ctx.hpmode },
         { "params_m1", s_ctx.params_m1 },
         { "params_m2", s_ctx.params_m2 },
         { "comp_m1",   s_ctx.comp_m1 },
