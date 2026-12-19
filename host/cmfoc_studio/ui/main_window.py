@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -35,16 +37,23 @@ from .tabs.console_tab import ConsoleTab
 from .tabs.dashboard_tab import DashboardTab
 from .tabs.tuning_tab import TuningTab
 from .widgets.hp_dialog import HighPowerSafetyDialog
+from .widgets.update_dialog import UpdateCheckWorker, UpdateDialog
+from ..updater import (
+    DEFAULT_RELEASES_URL,
+    UpdateCheckResult,
+    evaluate_firmware_status,
+    launch_windows_self_update,
+)
 
 
 class MainWindow(QMainWindow):
     """Top-level CMFOC Studio window."""
 
-    def __init__(self) -> None:
+    def __init__(self, auto_check_updates: bool = True) -> None:
         super().__init__()
         self.setWindowTitle(f"CMFOC Studio v{__version__}  ·  {__release__}  (Proto v{__proto_version__})")
         self.resize(1380, 860)
-        self.setMinimumSize(1120, 700)
+        self.setMinimumSize(1200, 700)
 
         self._uart = UartLink(self)
         self._uart.connected_changed.connect(self._on_uart_conn)
@@ -56,6 +65,13 @@ class MainWindow(QMainWindow):
         self._hw_rev: Optional[str] = None
         self._fw_ver: Optional[str] = None
         self._mcu_name: Optional[str] = None
+
+        # GitHub update state & board firmware version reminder state
+        self._update_result: Optional[UpdateCheckResult] = None
+        self._update_worker: Optional[UpdateCheckWorker] = None
+        self._dismissed_studio_ver: Optional[str] = None
+        self._dismissed_fw_key: Optional[tuple[str, str, str]] = None
+        self._logged_fw_key: Optional[tuple[str, str, str]] = None
 
         # High-Power Mode live state (always boots OFF on board cold-start)
         self._hp_mode = False
@@ -78,6 +94,9 @@ class MainWindow(QMainWindow):
         sc.setContext(Qt.ShortcutContext.WindowShortcut)
         sc.activated.connect(self._on_space_estop)
 
+        if auto_check_updates:
+            QTimer.singleShot(2500, self._check_updates_silent)
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -86,6 +105,8 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         root.addWidget(self._build_hud())
+        root.addWidget(self._build_studio_update_banner())
+        root.addWidget(self._build_fw_reminder_banner())
 
         self._tabs = QTabWidget()
         self._tabs.setDocumentMode(True)
@@ -106,17 +127,24 @@ class MainWindow(QMainWindow):
         hud = QFrame()
         hud.setObjectName("HudBar")
         lay = QHBoxLayout(hud)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
 
         brand = QLabel("CMFOC Studio")
         brand.setObjectName("BrandTitle")
         lay.addWidget(brand)
 
-        ver = QLabel(f"v{__version__}")
-        ver.setProperty("class", "Pill")
-        ver.setToolTip(f"{__release__}  ·  Proto v{__proto_version__}")
-        lay.addWidget(ver)
+        self._btn_ver = QPushButton(f"v{__version__} · 检查更新")
+        self._btn_ver.setObjectName("VerPillBtn")
+        self._btn_ver.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ver.setToolTip(f"{__release__}  ·  Proto v{__proto_version__}  ·  点击检查 GitHub 上位机与固件更新")
+        self._btn_ver.clicked.connect(self._open_update_dialog)
+        lay.addWidget(self._btn_ver)
+
+        sep1 = QFrame()
+        sep1.setFrameShape(QFrame.Shape.VLine)
+        sep1.setStyleSheet("color: #263147; background-color: #263147; max-width: 1px; margin: 4px 2px;")
+        lay.addWidget(sep1)
 
         self._pill_hw = QLabel("HW: 未连接")
         self._pill_hw.setProperty("class", "Pill")
@@ -124,25 +152,25 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._pill_hw)
 
         self._cmb_port = QComboBox()
-        self._cmb_port.setFixedWidth(185)
+        self._cmb_port.setFixedWidth(164)
         lay.addWidget(self._cmb_port)
 
         b_ref = QPushButton("刷新")
-        b_ref.setFixedWidth(48)
+        b_ref.setFixedWidth(44)
         b_ref.setStyleSheet("padding: 5px 4px;")
         b_ref.setToolTip("刷新串口列表")
         b_ref.clicked.connect(self._refresh_ports)
         lay.addWidget(b_ref)
 
         self._cmb_baud = QComboBox()
-        self._cmb_baud.setFixedWidth(115)
+        self._cmb_baud.setFixedWidth(92)
         for b in UART_BAUD_CHOICES:
             self._cmb_baud.addItem(f"{b/1e6:.2g}M" if b >= 1000000 else f"{b}", b)
         self._cmb_baud.setCurrentIndex(UART_BAUD_CHOICES.index(DEFAULT_UART_BAUD))
         lay.addWidget(self._cmb_baud)
 
         self._cmb_rate = QComboBox()
-        self._cmb_rate.setFixedWidth(82)
+        self._cmb_rate.setFixedWidth(74)
         for hz in (100, 200, 500, 1000):
             self._cmb_rate.addItem(f"{hz} Hz", hz)
         self._cmb_rate.setCurrentIndex(1)  # 200 Hz default
@@ -231,6 +259,10 @@ class MainWindow(QMainWindow):
             tip_parts.append(f"固件: v{self._fw_ver}")
         if self._mcu_name:
             tip_parts.append(f"MCU: {self._mcu_name}")
+        if self._fw_ver and self._update_result and self._update_result.latest_firmware:
+            fw_st = evaluate_firmware_status(self._fw_ver, self._update_result.latest_firmware)
+            if fw_st.needs_reminder:
+                tip_parts.append(f"⚠ 可升级至固件 v{fw_st.latest_version}")
         self._pill_hw.setToolTip("  |  ".join(tip_parts))
         hp_tag = "  ·  [🔥 高功率模式]" if self._hp_mode else ""
         self.setWindowTitle(f"CMFOC Studio v{__version__}  ·  {hw}{hp_tag}  (Proto v{__proto_version__})")
@@ -244,6 +276,9 @@ class MainWindow(QMainWindow):
         self._hw_rev = None
         self._fw_ver = None
         self._mcu_name = None
+        self._dismissed_fw_key = None
+        self._logged_fw_key = None
+        self._banner_fw.setVisible(False)
         if ok:
             self._update_hw_badge(None, connected=True)
             # Query board identity, parameters, CAN state, then start binary telemetry stream
@@ -436,6 +471,8 @@ class MainWindow(QMainWindow):
                 self._update_hw_badge(self._hw_rev, connected=True)
             elif self._hw_rev:
                 self._update_hw_badge(self._hw_rev, connected=True)
+            if "fw" in ident or "hw" in ident:
+                self._evaluate_board_fw_reminder()
         self.tab_dash.handle_ascii_line(line)
         self.tab_tune.handle_ascii_line(line)
         self.tab_cal.handle_ascii_line(line)
@@ -479,7 +516,195 @@ class MainWindow(QMainWindow):
             self._pill_link.style().unpolish(self._pill_link)
             self._pill_link.style().polish(self._pill_link)
 
+    def _build_studio_update_banner(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("UpdateBannerStudio")
+        bar.setVisible(False)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 6, 14, 6)
+        lay.setSpacing(10)
+
+        self._lbl_banner_studio = QLabel("")
+        self._lbl_banner_studio.setStyleSheet("color: #E0F2FE; font-weight: 600;")
+        lay.addWidget(self._lbl_banner_studio, 1)
+
+        btn_go = QPushButton("立即升级")
+        btn_go.setObjectName("SuccessBtn")
+        btn_go.setStyleSheet("padding: 3px 12px; font-size: 12px;")
+        btn_go.clicked.connect(self._open_update_dialog)
+        lay.addWidget(btn_go)
+
+        btn_dismiss = QPushButton("稍后")
+        btn_dismiss.setStyleSheet("padding: 3px 10px; font-size: 12px;")
+        btn_dismiss.clicked.connect(self._dismiss_studio_banner)
+        lay.addWidget(btn_dismiss)
+        self._banner_studio = bar
+        return bar
+
+    def _build_fw_reminder_banner(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("UpdateBannerFw")
+        bar.setVisible(False)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 6, 14, 6)
+        lay.setSpacing(10)
+
+        self._lbl_banner_fw = QLabel("")
+        self._lbl_banner_fw.setStyleSheet("color: #FEF3C7; font-weight: 600;")
+        lay.addWidget(self._lbl_banner_fw, 1)
+
+        btn_detail = QPushButton("查看详情")
+        btn_detail.setObjectName("WarnBtn")
+        btn_detail.setStyleSheet("padding: 3px 12px; font-size: 12px;")
+        btn_detail.clicked.connect(self._open_update_dialog)
+        lay.addWidget(btn_detail)
+
+        btn_rel = QPushButton("固件 Release ↗")
+        btn_rel.setStyleSheet("padding: 3px 10px; font-size: 12px;")
+        btn_rel.clicked.connect(self._open_fw_release_url)
+        lay.addWidget(btn_rel)
+
+        btn_dismiss = QPushButton("忽略")
+        btn_dismiss.setStyleSheet("padding: 3px 10px; font-size: 12px;")
+        btn_dismiss.clicked.connect(self._dismiss_fw_banner)
+        lay.addWidget(btn_dismiss)
+        self._banner_fw = bar
+        return bar
+
+    def _check_updates_silent(self) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        self._update_worker = UpdateCheckWorker(parent=self)
+        self._update_worker.finished_ok.connect(self._on_update_check_result)
+        self._update_worker.failed.connect(self._on_update_check_silent_err)
+        self._update_worker.start()
+
+    def _on_update_check_silent_err(self, err: str) -> None:
+        first_line = err.splitlines()[0] if err else "未知错误"
+        self.tab_con.append_line(f"[UPDATE] 后台检查 GitHub 更新未成功：{first_line}")
+
+    def _on_update_check_result(self, res: UpdateCheckResult) -> None:
+        self._update_result = res
+        if res.studio_update_available and res.latest_studio is not None:
+            new_ver = res.latest_studio.version
+            self._btn_ver.setText(f"⬆ v{new_ver} · 立即更新")
+            self._btn_ver.setObjectName("VerPillUpdate")
+            self._btn_ver.setToolTip(
+                f"发现新版 CMFOC Studio v{new_ver}（当前 v{__version__}），点击下载并覆盖更新"
+            )
+            self._btn_ver.style().unpolish(self._btn_ver)
+            self._btn_ver.style().polish(self._btn_ver)
+
+            if self._dismissed_studio_ver != new_ver:
+                self._lbl_banner_studio.setText(
+                    f"🚀 发现 CMFOC Studio 新版本 v{new_ver}（当前 v{__version__}），支持一键下载覆盖并自动重启。"
+                )
+                self._banner_studio.setVisible(True)
+            self.tab_con.append_line(
+                f"[UPDATE] 发现 CMFOC Studio 新版本 v{new_ver}（当前 v{__version__}），点击顶部版本徽章即可升级"
+            )
+        else:
+            self._btn_ver.setText(f"v{__version__} · 检查更新")
+            self._btn_ver.setObjectName("VerPillBtn")
+            self._btn_ver.setToolTip(
+                f"{__release__}  ·  Proto v{__proto_version__}  ·  已是最新（点击重新检查 GitHub 更新）"
+            )
+            self._btn_ver.style().unpolish(self._btn_ver)
+            self._btn_ver.style().polish(self._btn_ver)
+            self._banner_studio.setVisible(False)
+
+        self._evaluate_board_fw_reminder()
+
+    def _evaluate_board_fw_reminder(self) -> None:
+        if not self._uart.is_connected or not self._fw_ver or self._update_result is None:
+            self._banner_fw.setVisible(False)
+            return
+
+        fw_st = evaluate_firmware_status(self._fw_ver, self._update_result.latest_firmware)
+        if self._hw_rev:
+            self._update_hw_badge(self._hw_rev, connected=True)
+
+        if not fw_st.needs_reminder:
+            self._banner_fw.setVisible(False)
+            return
+
+        key = (self._hw_rev or "", fw_st.board_version, fw_st.latest_version)
+        if self._logged_fw_key != key:
+            self._logged_fw_key = key
+            self.tab_con.append_line(
+                f"[UPDATE] ⚠ 驱动板固件提醒：当前板载 v{fw_st.board_version}，GitHub 最新固件 v{fw_st.latest_version}，建议使用 CMFOC Flasher 升级"
+            )
+
+        if self._dismissed_fw_key == key:
+            return
+
+        hw_prefix = f"{self._hw_rev} " if self._hw_rev else ""
+        self._lbl_banner_fw.setText(
+            f"⚠ 固件升级提醒：当前 {hw_prefix}板载固件为 v{fw_st.board_version}，"
+            f"GitHub 最新固件为 v{fw_st.latest_version}，建议使用 CMFOC Flasher 升级固件。"
+        )
+        self._banner_fw.setVisible(True)
+
+    def _dismiss_studio_banner(self) -> None:
+        if self._update_result and self._update_result.latest_studio:
+            self._dismissed_studio_ver = self._update_result.latest_studio.version
+        self._banner_studio.setVisible(False)
+
+    def _dismiss_fw_banner(self) -> None:
+        if self._fw_ver and self._update_result and self._update_result.latest_firmware:
+            fw_st = evaluate_firmware_status(self._fw_ver, self._update_result.latest_firmware)
+            self._dismissed_fw_key = (self._hw_rev or "", fw_st.board_version, fw_st.latest_version)
+        self._banner_fw.setVisible(False)
+
+    def _open_fw_release_url(self) -> None:
+        url = DEFAULT_RELEASES_URL
+        if self._update_result and self._update_result.latest_firmware and self._update_result.latest_firmware.html_url:
+            url = self._update_result.latest_firmware.html_url
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _open_update_dialog(self) -> None:
+        dlg = UpdateDialog(
+            initial_result=self._update_result,
+            board_hw=self._hw_rev,
+            board_fw=self._fw_ver,
+            on_apply_update=self._apply_studio_update,
+            on_result_refreshed=self._on_update_check_result,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _apply_studio_update(self, staged_exe: Path) -> bool:
+        if self._uart.is_connected:
+            ans = QMessageBox.question(
+                self,
+                "升级前确认断开驱动板",
+                "当前正连接 CMFOC 驱动板。\n\n"
+                "执行原地覆盖更新并自动重启前，上位机将先发送 STOP ALL 停机并断开串口连接，是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+            self._uart.send_command("STOP ALL")
+            self.tab_dash.scope.stop_csv()
+            self.tab_can.shutdown()
+            self._uart.disconnect_port()
+
+        try:
+            launch_windows_self_update(staged_exe)
+        except Exception as e:
+            QMessageBox.critical(self, "启动更新失败", str(e))
+            return False
+
+        self.tab_con.append_line("[UPDATE] 已启动原地覆盖更新脚本，CMFOC Studio 即将退出并自动重启...")
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(120, app.quit)
+        return True
+
     def closeEvent(self, event) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(1000)
         self.tab_dash.scope.stop_csv()
         self.tab_can.shutdown()
         self._uart.disconnect_port()

@@ -185,6 +185,56 @@ QPushButton#GhostBtn:hover {
     border-color: rgba(56, 189, 248, 0.4);
 }
 
+QPushButton#VerUpdateBtn {
+    background-color: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+QPushButton#VerUpdateBtn:hover {
+    background-color: rgba(56, 189, 248, 0.26);
+    border-color: #38bdf8;
+    color: #f0f9ff;
+}
+
+QPushButton#VerUpdateAvailBtn {
+    background-color: rgba(16, 185, 129, 0.22);
+    color: #6ee7b7;
+    border: 1px solid rgba(52, 211, 153, 0.65);
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    font-weight: 800;
+}
+QPushButton#VerUpdateAvailBtn:hover {
+    background-color: rgba(16, 185, 129, 0.34);
+    border-color: #34d399;
+    color: #ecfdf5;
+}
+
+QFrame#UpdateBanner {
+    background-color: rgba(6, 78, 59, 0.85);
+    border-bottom: 1px solid rgba(52, 211, 153, 0.55);
+}
+
+QProgressBar {
+    background-color: rgba(7, 17, 33, 0.9);
+    border: 1px solid rgba(148, 184, 224, 0.22);
+    border-radius: 7px;
+    text-align: center;
+    color: #f8fafc;
+    font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    min-height: 22px;
+}
+QProgressBar::chunk {
+    background-color: #0ea5e9;
+    border-radius: 6px;
+}
+
 /* Inputs & ComboBoxes */
 QLineEdit, QComboBox, QSpinBox {
     background-color: rgba(7, 17, 33, 0.9);

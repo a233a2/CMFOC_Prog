@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.0.0'
+    [string]$Version = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -11,6 +11,13 @@ $entry      = Join-Path $flasherDir 'flasher_entry.py'
 $dist       = Join-Path $root 'dist'
 $work       = Join-Path $root 'build\pyinstaller_flasher'
 $stageOcd   = Join-Path $work 'bundled_openocd'
+
+if (-not (Test-Path -LiteralPath $py)) {
+    throw "Python venv not found: $py"
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = (& $py -c "import sys; sys.path.insert(0, r'$flasherDir'); from cmfoc_flasher.core.config import APP_VERSION; print(APP_VERSION)").Trim()
+}
 $name       = "CMFOC_Flasher_v$Version"
 
 $openocdRoot = Join-Path $root '.tools\openocd'
@@ -91,8 +98,11 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
 }
 
-$exe = Join-Path $dist "$name.exe"
-$fi  = Get-Item -LiteralPath $exe
-$sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
+$exe    = Join-Path $dist "$name.exe"
+$fi     = Get-Item -LiteralPath $exe
+$sha    = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+$shaTxt = Join-Path $dist "${name}_SHA256SUMS.txt"
+"$sha  $name.exe" | Set-Content -LiteralPath $shaTxt -Encoding ASCII
 Write-Host ("PACKAGE OK: {0} ({1:N2} MB)" -f $exe, ($fi.Length / 1MB))
 Write-Host "SHA256: $sha"
+Write-Host "SHA256SUMS: $shaTxt"

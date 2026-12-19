@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from .ui.main_window import MainWindow
 from .ui.theme import STYLESHEET
+from .updater import cleanup_leftover_backup
 
 
 def _configure_gpu_surface() -> None:
@@ -25,12 +26,14 @@ def _configure_gpu_surface() -> None:
 
 
 def main() -> int:
+    cleanup_leftover_backup()
     _configure_gpu_surface()
     app = QApplication(sys.argv)
     app.setApplicationName("CMFOC Studio")
     app.setStyleSheet(STYLESHEET)
-    win = MainWindow()
-    if "--smoke-test" in sys.argv:
+    smoke = "--smoke-test" in sys.argv
+    win = MainWindow(auto_check_updates=not smoke)
+    if smoke:
         win.show()
         for i in range(win._tabs.count()):
             win._tabs.setCurrentIndex(i)

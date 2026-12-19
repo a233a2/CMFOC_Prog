@@ -6,9 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent, QTextCursor
-from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -49,7 +48,12 @@ from ..core.github_client import (
     compute_sha256,
     list_cached_firmwares,
 )
+from ..core.self_updater import (
+    FlasherUpdateCheckResult,
+    launch_windows_self_update,
+)
 from .settings_dialog import SettingsDialog
+from .update_dialog import FlasherUpdateCheckWorker, FlasherUpdateDialog
 from .widgets import CircularGauge, DropZoneWidget, FocWaveHeader, TrackCard
 
 
@@ -206,7 +210,7 @@ class FlashWorker(QThread):
 class MainWindow(QMainWindow):
     """Main desktop window for CMFOC Firmware Flasher."""
 
-    def __init__(self):
+    def __init__(self, auto_check_updates: bool = True, auto_fetch: bool = True):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1160, 790)
@@ -223,6 +227,9 @@ class MainWindow(QMainWindow):
         self._probe_worker: Optional[ProbeWorker] = None
         self._flash_worker: Optional[FlashWorker] = None
         self._reset_worker: Optional[ResetWorker] = None
+        self._update_worker: Optional[FlasherUpdateCheckWorker] = None
+        self._update_result: Optional[FlasherUpdateCheckResult] = None
+        self._dismissed_update_ver: Optional[str] = None
         self._busy = False
 
         self._build_ui()
@@ -240,7 +247,10 @@ class MainWindow(QMainWindow):
         else:
             self._log("warn", "未自动检测到 OpenOCD，请在右上角「设置」中指定路径。")
 
-        self._fetch_all_tracks()
+        if auto_fetch:
+            self._fetch_all_tracks()
+        if auto_check_updates:
+            QTimer.singleShot(2500, self._check_self_update_silent)
 
     # ------------------------------------------------------------------ UI setup
     def _build_ui(self) -> None:
@@ -254,7 +264,9 @@ class MainWindow(QMainWindow):
         self.header = FocWaveHeader()
         self.header.probeClicked.connect(self._on_probe_clicked)
         self.header.settingsClicked.connect(self._on_settings_clicked)
+        self.header.updateClicked.connect(self._on_update_clicked)
         root.addWidget(self.header)
+        root.addWidget(self._build_update_banner())
 
         # Main padded body
         body = QWidget()
@@ -979,6 +991,99 @@ class MainWindow(QMainWindow):
     def _copy_log(self) -> None:
         QApplication.clipboard().setText(self.console.toPlainText())
         self._log("info", "日志已复制到剪贴板")
+
+    def _build_update_banner(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("UpdateBanner")
+        bar.setVisible(False)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(20, 6, 20, 6)
+        lay.setSpacing(10)
+
+        self._lbl_update_banner = QLabel("")
+        self._lbl_update_banner.setStyleSheet("color: #ecfdf5; font-weight: 700; background: transparent;")
+        lay.addWidget(self._lbl_update_banner, 1)
+
+        btn_go = QPushButton("立即升级")
+        btn_go.setObjectName("AutoLatestBtn")
+        btn_go.setStyleSheet("padding: 4px 12px; font-size: 12px;")
+        btn_go.clicked.connect(self._on_update_clicked)
+        lay.addWidget(btn_go)
+
+        btn_later = QPushButton("稍后")
+        btn_later.setObjectName("GhostBtn")
+        btn_later.clicked.connect(self._dismiss_update_banner)
+        lay.addWidget(btn_later)
+        self._update_banner = bar
+        return bar
+
+    def _check_self_update_silent(self) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        repo = self.settings.repo_for_track(TRACK_PROG.key)
+        self._update_worker = FlasherUpdateCheckWorker(repo=repo, parent=self)
+        self._update_worker.finishedOk.connect(self._on_self_update_result)
+        self._update_worker.failed.connect(self._on_self_update_silent_err)
+        self._update_worker.start()
+
+    def _on_self_update_silent_err(self, err: str) -> None:
+        first_line = err.splitlines()[0] if err else "未知错误"
+        self._log("info", f"后台检查烧录器更新未成功：{first_line}")
+
+    def _on_self_update_result(self, res: FlasherUpdateCheckResult) -> None:
+        self._update_result = res
+        if res.update_available and res.latest_release is not None:
+            new_ver = res.latest_release.version
+            self.header.set_update_available(new_ver)
+            if self._dismissed_update_ver != new_ver:
+                self._lbl_update_banner.setText(
+                    f"🚀 发现 CMFOC Flasher 新版本 v{new_ver}（当前 v{APP_VERSION}），支持一键下载覆盖并自动重启。"
+                )
+                self._update_banner.setVisible(True)
+            self._log("ok", f"发现 CMFOC Flasher 新版本 v{new_ver}（当前 v{APP_VERSION}），点击顶栏按钮即可升级")
+        else:
+            self.header.set_update_available(None)
+            self._update_banner.setVisible(False)
+
+    def _dismiss_update_banner(self) -> None:
+        if self._update_result and self._update_result.latest_release:
+            self._dismissed_update_ver = self._update_result.latest_release.version
+        self._update_banner.setVisible(False)
+
+    def _on_update_clicked(self) -> None:
+        repo = self.settings.repo_for_track(TRACK_PROG.key)
+        dlg = FlasherUpdateDialog(
+            repo=repo,
+            initial_result=self._update_result,
+            on_apply_update=self._apply_self_update,
+            on_result_refreshed=self._on_self_update_result,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _apply_self_update(self, staged_exe: Path) -> bool:
+        if self._busy:
+            QMessageBox.warning(
+                self,
+                "烧录进行中",
+                "当前正在执行 DAPLink 烧录/探测任务，请等待完成后再执行覆盖更新。",
+            )
+            return False
+        try:
+            launch_windows_self_update(staged_exe)
+        except Exception as e:
+            QMessageBox.critical(self, "启动更新失败", str(e))
+            return False
+        self._log("ok", "已启动原地覆盖更新脚本，CMFOC Flasher 即将退出并自动重启...")
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(120, app.quit)
+        return True
+
+    def closeEvent(self, event) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(1000)
+        super().closeEvent(event)
 
     def _log(self, level: str, text: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")

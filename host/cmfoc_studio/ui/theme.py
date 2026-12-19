@@ -267,6 +267,62 @@ QPushButton#HpBtnOn:hover {{
     border-color: #FDBA74;
 }}
 
+QPushButton#VerPillBtn {{
+    background-color: #142238;
+    border: 1px solid #2E4B70;
+    border-radius: 12px;
+    padding: 4px 11px;
+    font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    color: #7DD3FC;
+}}
+QPushButton#VerPillBtn:hover {{
+    background-color: #1B3354;
+    border-color: {M1_CYAN};
+    color: #F0F9FF;
+}}
+
+QPushButton#VerPillUpdate {{
+    background-color: #0C2D24;
+    border: 1px solid {OK_GREEN};
+    border-radius: 12px;
+    padding: 4px 11px;
+    font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    font-size: 12px;
+    font-weight: 700;
+    color: #34D399;
+}}
+QPushButton#VerPillUpdate:hover {{
+    background-color: #065F46;
+    border-color: #34D399;
+    color: #ECFDF5;
+}}
+
+QFrame#UpdateBannerStudio {{
+    background-color: #0B2538;
+    border-bottom: 1px solid #22D3EE;
+}}
+QFrame#UpdateBannerFw {{
+    background-color: #33220A;
+    border-bottom: 1px solid #F59E0B;
+}}
+
+QProgressBar {{
+    background-color: #0E1525;
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    text-align: center;
+    color: #F8FAFC;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    min-height: 20px;
+}}
+QProgressBar::chunk {{
+    background-color: #0891B2;
+    border-radius: 5px;
+}}
+
 QLabel.PillHpOn {{
     background-color: #431407;
     border: 1px solid #FB923C;

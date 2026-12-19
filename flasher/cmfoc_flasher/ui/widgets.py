@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.config import FirmwareTrack
+from ..core.config import APP_VERSION, FirmwareTrack
 
 
 class FocWaveHeader(QFrame):
@@ -36,6 +36,7 @@ class FocWaveHeader(QFrame):
 
     probeClicked = Signal()
     settingsClicked = Signal()
+    updateClicked = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -61,8 +62,16 @@ class FocWaveHeader(QFrame):
         )
         ver_pill = QLabel("GD32F527RM · DAPLink")
         ver_pill.setObjectName("BadgeCyan")
+
+        self.update_btn = QPushButton(f"v{APP_VERSION} · 检查更新")
+        self.update_btn.setObjectName("VerUpdateBtn")
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.setToolTip("点击检查 CMFOC Flasher 的 GitHub 最新版本")
+        self.update_btn.clicked.connect(self.updateClicked.emit)
+
         title_row.addWidget(self.title_lbl)
         title_row.addWidget(ver_pill)
+        title_row.addWidget(self.update_btn)
         title_row.addStretch()
 
         sub_lbl = QLabel("双核心 GitHub 云端固件同步 · CMFOC_Prog 原始伺服 / Simulink XCP 科研套件 · 离线烧录")
@@ -145,6 +154,18 @@ class FocWaveHeader(QFrame):
         self.net_pill.setObjectName("BadgeEmerald" if online else "BadgeAmber")
         self.net_pill.style().unpolish(self.net_pill)
         self.net_pill.style().polish(self.net_pill)
+
+    def set_update_available(self, new_version: Optional[str]) -> None:
+        if new_version:
+            self.update_btn.setText(f"⬆ v{new_version} · 立即更新")
+            self.update_btn.setObjectName("VerUpdateAvailBtn")
+            self.update_btn.setToolTip(f"发现新版 CMFOC Flasher v{new_version}（当前 v{APP_VERSION}），点击下载并覆盖重启")
+        else:
+            self.update_btn.setText(f"v{APP_VERSION} · 检查更新")
+            self.update_btn.setObjectName("VerUpdateBtn")
+            self.update_btn.setToolTip("当前已是最新版本（点击重新检查 GitHub 更新）")
+        self.update_btn.style().unpolish(self.update_btn)
+        self.update_btn.style().polish(self.update_btn)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
