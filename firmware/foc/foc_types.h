@@ -52,11 +52,18 @@
 #define FOC_STEP_MAX_SAMPLES    512U
 
 /* ---- Phase 4 Sensorless SMO & ABZ Encoder Defaults ---------------------- */
-#define FOC_DEF_ABZ_CPR         4000U       /* 1000-line x4 quadrature (set 10000 for 2500-line Kinco) */
-#define FOC_DEF_SMO_GAIN_V      6.0f        /* Sliding gain [V] (> peak BEMF at max speed) */
-#define FOC_DEF_SMO_ISTART_A    0.28f       /* Align + I/f ramp current [A] (24V/1A safe) */
-#define FOC_DEF_SMO_HANDOFF_RPM 280.0f      /* I/f -> SMO closed-loop handoff speed [RPM] */
-#define FOC_DEF_SMO_PLL_BW_HZ   22.0f       /* Quadrature back-EMF PLL bandwidth [Hz] */
+#define FOC_DEF_ABZ_CPR          4000U      /* 1000-line x4 quadrature (set 10000 for 2500-line Kinco) */
+#define FOC_DEF_SMO_GAIN_V       6.0f       /* Sliding gain [V] (> peak BEMF at max speed) */
+#define FOC_DEF_SMO_ISTART_A     0.28f      /* Align + I/f ramp current [A] (24V/1A safe) */
+#define FOC_DEF_SMO_HANDOFF_RPM  280.0f     /* I/f -> SMO closed-loop handoff speed [RPM] */
+#define FOC_DEF_SMO_PLL_BW_HZ    22.0f      /* Quadrature back-EMF PLL bandwidth [Hz] */
+
+/* ---- Phase 5 Sensorless Nonlinear Flux Observer (VESC Ortega) Defaults -- */
+#define FOC_DEF_FLUX_GAIN        1.00f      /* Normalized VESC Ortega gain (gamma = 2000*g / lambda^2) */
+#define FOC_DEF_FLUX_ISTART_A    0.28f      /* Align + I/f ramp current [A] (24V/1A safe) */
+#define FOC_DEF_FLUX_HANDOFF_RPM 120.0f     /* I/f -> Flux closed-loop handoff speed [RPM] */
+#define FOC_DEF_FLUX_PLL_BW_HZ   40.0f      /* Bidirectional angle-tracking PLL bandwidth [Hz] */
+#define FOC_DEF_FLUX_GAIN_SLOW   0.20f      /* Low-duty adaptive gain floor [0.05..1.0] */
 
 typedef enum {
     AXIS_CALIBRATE_ADC = 0U,
@@ -95,7 +102,8 @@ typedef enum {
     FAULT_ENC_CAL     = 10U,
     FAULT_OVERSPEED   = 11U,
     FAULT_SMO_LOCK    = 12U,
-    FAULT_OVERPOWER   = 13U
+    FAULT_OVERPOWER   = 13U,
+    FAULT_FLUX_LOCK   = 14U
 } axis_fault_t;
 
 typedef enum {
@@ -162,6 +170,13 @@ typedef struct {
     float    smo_i_start_a;     /* SMO align & I/f startup current [A] */
     float    smo_handoff_rpm;   /* SMO I/f -> closed-loop handoff speed [RPM] */
     float    smo_pll_bw_hz;     /* SMO quadrature PLL bandwidth [Hz] */
+
+    /* Phase 5: Sensorless Nonlinear Flux Observer (VESC Ortega) Configuration */
+    float    flux_gain;         /* Normalized VESC Ortega gain [0.1..10.0] */
+    float    flux_i_start_a;    /* Flux observer align & I/f startup current [A] */
+    float    flux_handoff_rpm;  /* Flux observer I/f -> closed-loop handoff speed [RPM] */
+    float    flux_pll_bw_hz;    /* Flux observer angle-tracking PLL bandwidth [Hz] */
+    float    flux_gain_slow;    /* Low-duty adaptive gain floor [0.05..1.0] */
 } foc_config_t;
 
 /* 256-bin Bidirectional ILC Anti-Cogging Table & Calibration State */
@@ -305,10 +320,11 @@ typedef struct {
     int32_t  cog_peak_c10;
     int32_t  cog_fric_c10;
 
-    /* Phase 4 sensorless SMO live diagnostics */
-    uint32_t smo_stage;         /* smo_stage_t (0..5) */
-    int32_t  smo_emf_mv;        /* Estimated back-EMF magnitude [mV] */
+    /* Phase 4/5 sensorless observer live diagnostics (SMO or Nonlinear Flux) */
+    uint32_t smo_stage;         /* smo_stage_t / flux_obs_stage_t (0..5) */
+    int32_t  smo_emf_mv;        /* SMO back-EMF [mV] */
     int32_t  smo_err_mrad;      /* Shadow angle diff vs sensored enc [mrad], 0 if no enc */
+    int32_t  flux_lam_uwb;      /* Nonlinear flux observer |eta| magnitude [uWb] */
 } axis_telem_t;
 
 const char *foc_state_name(uint32_t st);

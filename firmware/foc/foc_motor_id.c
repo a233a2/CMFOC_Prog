@@ -136,6 +136,11 @@ static void mid_compute_recommendations(foc_motor_id_t *m, const foc_config_t *c
     m->rec_smo_handoff_rpm = foc_clipf(rpm_ho, 180.0f, 1500.0f);
     m->rec_smo_pll_bw_hz   = (flux < 0.0020f) ? 35.0f : 22.0f;
 
+    /* VESC Nonlinear Flux Observer recommendations (normalized gain = 1.0 across all lambdas!) */
+    m->rec_flux_gain        = FOC_DEF_FLUX_GAIN;
+    m->rec_flux_handoff_rpm = foc_clipf(0.45f * rpm_ho, 60.0f, 600.0f);
+    m->rec_flux_pll_bw_hz   = (flux < 0.0020f) ? 60.0f : 40.0f;
+
     /* Confidence score 0..100 */
     int score = 100;
     if (m->warn_flags & FOC_MID_WARN_CURRENT_CLAMPED) { score -= 5; }
@@ -268,8 +273,8 @@ void foc_motor_id_start(foc_axis_t *ax, float i_test_a, bool static_only)
     m->i_test_req        = foc_clipf(i_test_a, 0.20f, i_max);
     m->i_test_eff        = m->i_test_req;
     m->static_only       = static_only ? 1U : 0U;
-    /* Auto-fallback to encoderless Rs->Ls->Flux path if no valid encoder is connected */
-    m->sensored          = ((ax->cfg.sensor_type != (uint8_t)SENSOR_SENSORLESS_SMO) &&
+    /* Auto-fallback to encoderless Rs->Ls->Flux path if sensorless or no valid encoder is connected */
+    m->sensored          = (!sensor_type_is_sensorless(ax->cfg.sensor_type) &&
                             (ax->obs.valid != 0U)) ? 1U : 0U;
 
     /* Preserve existing PP/Flux/Align as fallback if skipped in STATIC or SENSORLESS mode */
@@ -931,13 +936,18 @@ bool foc_motor_id_apply(foc_axis_t *ax, volatile axis_telem_t *t, uint32_t apply
         ax->cfg.cur_bw_hz     = m->rec_cur_bw_hz;
         foc_config_sync_imc_gains(&ax->cfg);
         if (!m->static_only) {
-            ax->cfg.smo_gain_v      = m->rec_smo_gain_v;
-            ax->cfg.smo_i_start_a   = m->rec_smo_i_start_a;
-            ax->cfg.smo_handoff_rpm = m->rec_smo_handoff_rpm;
-            ax->cfg.smo_pll_bw_hz   = m->rec_smo_pll_bw_hz;
+            ax->cfg.smo_gain_v       = m->rec_smo_gain_v;
+            ax->cfg.smo_i_start_a    = m->rec_smo_i_start_a;
+            ax->cfg.smo_handoff_rpm  = m->rec_smo_handoff_rpm;
+            ax->cfg.smo_pll_bw_hz    = m->rec_smo_pll_bw_hz;
+            ax->cfg.flux_gain        = m->rec_flux_gain;
+            ax->cfg.flux_i_start_a   = m->rec_smo_i_start_a;
+            ax->cfg.flux_handoff_rpm = m->rec_flux_handoff_rpm;
+            ax->cfg.flux_pll_bw_hz   = m->rec_flux_pll_bw_hz;
         }
     }
 
     foc_smo_sync_model(&ax->smo, &ax->cfg);
+    foc_flux_obs_sync_model(&ax->flux_obs, &ax->cfg);
     return true;
 }

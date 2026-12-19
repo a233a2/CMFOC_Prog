@@ -55,6 +55,7 @@ FAULT_NAMES = {
     11: "OVERSPEED",
     12: "SMO_LOCK",
     13: "OVERPOWER",
+    14: "FLUX_LOCK",
 }
 
 SENSOR_NAMES = {
@@ -62,6 +63,7 @@ SENSOR_NAMES = {
     1: "SPI",
     2: "ABZ",
     3: "SENSORLESS",
+    4: "FLUX",
 }
 
 # Little-endian packed binary telemetry layout (96 bytes total)
@@ -103,6 +105,7 @@ class AxisTelemetry:
     pos_ref_deg: float
     isr_us: float
     theta_e_rad: float
+    flux_obs: bool = False
 
     @property
     def bridge_on(self) -> bool:
@@ -122,7 +125,14 @@ class AxisTelemetry:
 
     @property
     def sensor_type(self) -> int:
-        return (self.flags >> 4) & 0x03
+        raw = (self.flags >> 4) & 0x03
+        if raw == 3 and self.flux_obs:
+            return 4
+        return raw
+
+    @property
+    def is_sensorless(self) -> bool:
+        return self.sensor_type in (3, 4)
 
     @property
     def ff_enable(self) -> bool:
@@ -188,6 +198,7 @@ class BoardTelemetry:
 
 def unpack_telem_payload(payload: bytes, host_time: float) -> BoardTelemetry:
     v = TELEM_STRUCT.unpack(payload)
+    bflags = v[5]
     axes = []
     for idx in range(2):
         o = 6 + idx * 18
@@ -210,6 +221,7 @@ def unpack_telem_payload(payload: bytes, host_time: float) -> BoardTelemetry:
             pos_ref_deg=v[o + 15] * 0.01,
             isr_us=v[o + 16] * 0.1,
             theta_e_rad=v[o + 17] * 1e-3,
+            flux_obs=bool(bflags & (0x0100 << idx)),
         ))
     return BoardTelemetry(
         host_time=host_time,

@@ -106,8 +106,9 @@ class TuningTab(QWidget):
         grid.addWidget(self._build_safety_limit_card(), 1, 1)
         grid.addWidget(self._build_encoder_observer_card(), 2, 0)
         grid.addWidget(self._build_smo_card(), 2, 1)
-        grid.addWidget(self._build_pwm_hw_card(), 3, 0, 1, 2)
-        grid.setRowStretch(4, 1)
+        grid.addWidget(self._build_flux_obs_card(), 3, 0, 1, 2)
+        grid.addWidget(self._build_pwm_hw_card(), 4, 0, 1, 2)
+        grid.setRowStretch(5, 1)
 
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
@@ -142,6 +143,7 @@ class TuningTab(QWidget):
         self._cmb_sensor = QComboBox()
         self._cmb_sensor.addItem("AS5600 (I2C 12-bit 磁编码器 · 3.0/3.1)", "AS5600")
         self._cmb_sensor.addItem("无感 SMO 滑模观测器 + PLL (双向自启动)", "SENSORLESS")
+        self._cmb_sensor.addItem("无感非线性磁链观测器 (VESC Ortega + PLL)", "FLUX")
         self._cmb_sensor.addItem("SPI0 14-bit 磁编码器 (MT6701 / AS5048A)", "SPI")
         self._cmb_sensor.addItem("ABZ 32-bit 硬件伺服编码器 (CMFOC 3.1)", "ABZ")
         self._cmb_sensor.currentIndexChanged.connect(self._update_sensor_hints)
@@ -174,6 +176,7 @@ class TuningTab(QWidget):
         self._spn_flux.setDecimals(3)
         self._spn_flux.setSuffix(" mWb")
         self._spn_flux.setValue(5.50)
+        self._spn_flux.valueChanged.connect(self._update_flux_gamma_hint)
 
         self._lbl_abz_cpr = QLabel("ABZ 4× 计数:")
         g.addWidget(QLabel("反馈源:"), 0, 0)
@@ -512,9 +515,94 @@ class TuningTab(QWidget):
         lay.addLayout(row)
         return f
 
+    def _build_flux_obs_card(self) -> QFrame:
+        f, lay = self._card(
+            "7. 无感非线性磁链观测器（VESC Ortega + PLL）",
+            "参考 VESC Ortega 磁链观测器（Bernard-Praly 全局收敛限幅 + 低速自适应增益缩放 + 双向角度 PLL），零反电势滤波相移、支持更低切入转速",
+        )
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_flux_g = QDoubleSpinBox()
+        self._spn_flux_g.setRange(0.10, 10.00)
+        self._spn_flux_g.setDecimals(2)
+        self._spn_flux_g.setSingleStep(0.10)
+        self._spn_flux_g.setValue(1.00)
+        self._spn_flux_g.setToolTip("归一化 Ortega 增益（自动按 1/λ² 缩放，对应 VESC γ = 2000·g / λ²，默认 1.00 适配绝大多数电机）")
+        self._spn_flux_g.valueChanged.connect(self._update_flux_gamma_hint)
+
+        self._spn_flux_i = QDoubleSpinBox()
+        self._spn_flux_i.setRange(0.10, 0.80)
+        self._spn_flux_i.setDecimals(2)
+        self._spn_flux_i.setSingleStep(0.02)
+        self._spn_flux_i.setSuffix(" A")
+        self._spn_flux_i.setValue(0.28)
+        self._spn_flux_i.setToolTip("预定位 + I/f 启动拉起电流（高功率模式下最高可调至 2.50 A）")
+
+        self._spn_flux_rpm = QDoubleSpinBox()
+        self._spn_flux_rpm.setRange(30.0, 1500.0)
+        self._spn_flux_rpm.setDecimals(0)
+        self._spn_flux_rpm.setSingleStep(10.0)
+        self._spn_flux_rpm.setSuffix(" RPM")
+        self._spn_flux_rpm.setValue(120.0)
+        self._spn_flux_rpm.setToolTip("I/f 切入磁链观测器闭环的转速阈值（磁链不随转速归零，可远低于 SMO 切入转速）")
+
+        self._spn_flux_pll = QDoubleSpinBox()
+        self._spn_flux_pll.setRange(10.0, 300.0)
+        self._spn_flux_pll.setDecimals(0)
+        self._spn_flux_pll.setSingleStep(5.0)
+        self._spn_flux_pll.setSuffix(" Hz")
+        self._spn_flux_pll.setValue(40.0)
+        self._spn_flux_pll.setToolTip("双向二阶角度跟踪 PLL 带宽（用于平滑转速反馈；换相角采用零相移瞬时磁链角）")
+
+        self._spn_flux_slow = QDoubleSpinBox()
+        self._spn_flux_slow.setRange(0.05, 1.00)
+        self._spn_flux_slow.setDecimals(2)
+        self._spn_flux_slow.setSingleStep(0.05)
+        self._spn_flux_slow.setValue(0.20)
+        self._spn_flux_slow.setToolTip("对应 VESC foc_observer_gain_slow：低占空比/低速时增益下限比例，抑制 ADC 采样与死区噪声")
+        self._spn_flux_slow.valueChanged.connect(self._update_flux_gamma_hint)
+
+        g.addWidget(QLabel("归一化增益 Gain:"), 0, 0)
+        g.addWidget(self._spn_flux_g, 0, 1)
+        g.addWidget(QLabel("启动电流 I_start:"), 0, 2)
+        g.addWidget(self._spn_flux_i, 0, 3)
+        g.addWidget(QLabel("切入转速 Handoff:"), 0, 4)
+        g.addWidget(self._spn_flux_rpm, 0, 5)
+        g.addWidget(QLabel("锁相环带宽 PLL:"), 1, 0)
+        g.addWidget(self._spn_flux_pll, 1, 1)
+        g.addWidget(QLabel("低速增益下限 Slow:"), 1, 2)
+        g.addWidget(self._spn_flux_slow, 1, 3)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_flux = QPushButton("应用磁链观测器参数")
+        btn_flux.setObjectName("PrimaryBtn")
+        btn_flux.clicked.connect(self._apply_flux_obs)
+        self._lbl_flux_gamma = QLabel("VESC 等效 γ = 6.61e+07 · 低速下限 20%")
+        self._lbl_flux_gamma.setProperty("class", "Pill")
+        row.addWidget(btn_flux)
+        row.addStretch(1)
+        row.addWidget(self._lbl_flux_gamma)
+        lay.addLayout(row)
+        self._update_flux_gamma_hint()
+        return f
+
+    def _update_flux_gamma_hint(self) -> None:
+        if not hasattr(self, "_lbl_flux_gamma") or not hasattr(self, "_spn_flux_g"):
+            return
+        lam_wb = max(self._spn_flux.value() * 1e-3, 1e-4)
+        g = self._spn_flux_g.value()
+        slow = self._spn_flux_slow.value()
+        gamma_vesc = (2000.0 * g) / (lam_wb * lam_wb)
+        self._lbl_flux_gamma.setText(
+            f"VESC 等效 γ = {gamma_vesc:.2e} · 径向极点 {1000.0 * g:.0f} rad/s · 低速下限 {slow * 100.0:.0f}%"
+        )
+
     def _build_pwm_hw_card(self) -> QFrame:
         f, lay = self._card(
-            "7. PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
+            "8. PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
             "双路 180° 错相中心对齐 PWM（10–30 kHz）与硬件互补死区（100–1500 ns，4 段 DTCFG 向上安全取整）；改后点击「保存到 Flash」可掉电记忆",
         )
         g = QGridLayout()
@@ -598,6 +686,7 @@ class TuningTab(QWidget):
         self._spn_ocp.setMaximum(self._hard_ocp_ma)
         self._spn_cala.setMaximum(self._hard_cal_a)
         self._spn_smo_i.setMaximum(self._hard_cal_a)
+        self._spn_flux_i.setMaximum(self._hard_cal_a)
         tag = "🔥 高功率" if self._hp_mode else "标准"
         self._lbl_hard.setText(
             f"[{tag}] Iq≤{self._hard_iq_a:.2f}A · OCP≤{self._hard_ocp_ma}mA · "
@@ -671,6 +760,14 @@ class TuningTab(QWidget):
             f"{self._spn_smo_rpm.value():.0f} {self._spn_smo_pll.value():.0f}"
         )
 
+    def _apply_flux_obs(self) -> None:
+        ax = self._axis_token()
+        self._send(
+            f"FLUX {ax} {self._spn_flux_g.value():.2f} {self._spn_flux_i.value():.2f} "
+            f"{self._spn_flux_rpm.value():.0f} {self._spn_flux_pll.value():.0f} {self._spn_flux_slow.value():.2f}"
+        )
+        self._send("PARAMS ALL")
+
     def _apply_abz(self) -> None:
         ax = self._axis_token()
         self._send(f"ABZ {ax} {self._spn_abz_cpr.value()}")
@@ -741,6 +838,8 @@ class TuningTab(QWidget):
             "curbw": float(self._spn_curbw.value()),
             "smo_g": float(self._spn_smo_g.value()),
             "smo_rpm": float(self._spn_smo_rpm.value()),
+            "flux_g": float(self._spn_flux_g.value()),
+            "flux_rpm": float(self._spn_flux_rpm.value()),
         }
         max_itest = min(self._hard_iq_a * 0.90, max(self._spn_ocp.value() * 0.00055, 0.25))
         dlg = MotorIdDialog(axis, sensor, cur_params, max_itest, self._send, self)
@@ -853,7 +952,18 @@ class TuningTab(QWidget):
                     self._spn_smo_rpm.setValue(float(kv["smo_rpm"]))
                 if "smo_pll" in kv:
                     self._spn_smo_pll.setValue(float(kv["smo_pll"]))
+                if "flux_g" in kv:
+                    self._spn_flux_g.setValue(float(kv["flux_g"]))
+                if "flux_i" in kv:
+                    self._spn_flux_i.setValue(float(kv["flux_i"]))
+                if "flux_rpm" in kv:
+                    self._spn_flux_rpm.setValue(float(kv["flux_rpm"]))
+                if "flux_pll" in kv:
+                    self._spn_flux_pll.setValue(float(kv["flux_pll"]))
+                if "flux_slow" in kv:
+                    self._spn_flux_slow.setValue(float(kv["flux_slow"]))
                 if "abz_cpr" in kv:
                     self._spn_abz_cpr.setValue(int(kv["abz_cpr"]))
+                self._update_flux_gamma_hint()
             except ValueError:
                 pass

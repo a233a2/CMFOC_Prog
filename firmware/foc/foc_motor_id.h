@@ -100,6 +100,9 @@ typedef struct {
     float    rec_smo_i_start_a;
     float    rec_smo_handoff_rpm;
     float    rec_smo_pll_bw_hz;
+    float    rec_flux_gain;
+    float    rec_flux_handoff_rpm;
+    float    rec_flux_pll_bw_hz;
 
     /* Internal 20 kHz working state */
     uint32_t ticks;

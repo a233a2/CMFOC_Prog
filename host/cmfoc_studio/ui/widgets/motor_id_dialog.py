@@ -87,7 +87,7 @@ class MotorIdDialog(QDialog):
         hdr.addWidget(title)
 
         sens_pill = QLabel(f"反馈源: {self._sensor}")
-        sens_pill.setProperty("class", "PillHw31" if self._sensor != "SENSORLESS" else "PillHw30")
+        sens_pill.setProperty("class", "PillHw31" if self._sensor not in ("SENSORLESS", "FLUX") else "PillHw30")
         hdr.addWidget(sens_pill)
         hdr.addStretch(1)
 
@@ -139,11 +139,12 @@ class MotorIdDialog(QDialog):
         mode_row.addWidget(self._btn_mode_static, 1)
         ml.addLayout(mode_row)
 
-        if self._sensor == "SENSORLESS":
+        if self._sensor in ("SENSORLESS", "FLUX"):
+            obs_lbl = "无感磁链观测器 (VESC Ortega)" if self._sensor == "FLUX" else "无感 SMO"
             note = (
-                "提示：当前为无感 SMO 模式，物理上无法自动测量极对数 PP，将沿用当前 PP="
-                f"{int(self._cur.get('pp', 7))}（仅影响 RPM 显示，不影响 FOC/SMO 闭环），"
-                "其余 Rs / Ls / 死区 / 磁链 Flux / SMO 增益与切入转速均全自动辨识。"
+                f"提示：当前为{obs_lbl}模式，物理上无法自动测量极对数 PP，将沿用当前 PP="
+                f"{int(self._cur.get('pp', 7))}（仅影响 RPM 显示，不影响无感 FOC 闭环），"
+                "其余 Rs / Ls / 死区 / 磁链 Flux / SMO 与非线性磁链观测器推荐参数均全自动辨识。"
             )
         else:
             note = (
@@ -187,7 +188,7 @@ class MotorIdDialog(QDialog):
         self._spn_itest.setDecimals(2)
         self._spn_itest.setSingleStep(0.05)
         self._spn_itest.setSuffix(" A")
-        default_i = 0.80 if self._sensor == "SENSORLESS" else 0.40
+        default_i = 0.80 if self._sensor in ("SENSORLESS", "FLUX") else 0.40
         self._spn_itest.setValue(min(default_i, self._max_itest))
         cur_grid.addWidget(self._spn_itest)
         lbl_lim = QLabel(f"（当前轴安全上限 ≤ {self._max_itest:.2f} A，受 OCP 保护约束）")
@@ -448,7 +449,7 @@ class MotorIdDialog(QDialog):
         if self._static_only:
             self._set_step_state(3, "skip", "静止模式跳过")
             self._set_step_state(4, "skip", "静止模式跳过")
-        elif self._sensor == "SENSORLESS":
+        elif self._sensor in ("SENSORLESS", "FLUX"):
             self._set_step_state(3, "skip", "无感模式跳过")
         self._set_step_state(1, "active", "斜坡升压锁转子...")
 
@@ -518,7 +519,7 @@ class MotorIdDialog(QDialog):
                 if self._saw_step3:
                     self._set_step_state(3, "done", f"PP = {pp}")
                 elif not self._static_only:
-                    skip_txt = "无感模式跳过" if self._sensor == "SENSORLESS" else "未检测到编码器，已自动跳过"
+                    skip_txt = "无感模式跳过" if self._sensor in ("SENSORLESS", "FLUX") else "未检测到编码器，已自动跳过"
                     self._set_step_state(3, "skip", skip_txt)
                 self._set_step_state(4, "active", "自适应 I/f 旋转测反电动势...")
                 self._pbar.setValue(78)
@@ -565,6 +566,9 @@ class MotorIdDialog(QDialog):
         rec_smo_i = float(r.get("rec_smo_i", "0.28"))
         rec_smo_rpm = float(r.get("rec_smo_rpm", "280"))
         rec_smo_pll = float(r.get("rec_smo_pll", "22"))
+        rec_flux_g = float(r.get("rec_flux_g", "1.00"))
+        rec_flux_rpm = float(r.get("rec_flux_rpm", "120"))
+        rec_flux_pll = float(r.get("rec_flux_pll", "40"))
         qual = int(r.get("qual", "100"))
         warn_mask = int(r.get("warn", "0x0"), 0)
 
@@ -649,6 +653,14 @@ class MotorIdDialog(QDialog):
                     f"PLL 带宽 {rec_smo_pll:.0f} Hz（按磁链自动适配）",
                 )
             )
+            rows.append(
+                (
+                    "推荐磁链观测器",
+                    f"g={self._cur.get('flux_g', 1.0):.2f} / {self._cur.get('flux_rpm', 120.0):.0f}RPM",
+                    f"g={rec_flux_g:.2f} / {rec_smo_i:.2f}A / {rec_flux_rpm:.0f}RPM",
+                    f"VESC Ortega · PLL {rec_flux_pll:.0f} Hz",
+                )
+            )
 
         self._tbl.setRowCount(len(rows))
         for row_idx, (name, old_s, new_s, note_s) in enumerate(rows):
@@ -661,7 +673,7 @@ class MotorIdDialog(QDialog):
 
         self._chk_app_align.setEnabled(pp_auto)
         self._chk_app_align.setChecked(pp_auto)
-        offer_smo_switch = (not is_static) and (not pp_auto) and (self._sensor != "SENSORLESS")
+        offer_smo_switch = (not is_static) and (not pp_auto) and (self._sensor not in ("SENSORLESS", "FLUX"))
         self._chk_switch_smo.setVisible(offer_smo_switch)
         self._chk_switch_smo.setChecked(offer_smo_switch and self._no_enc_fallback)
 

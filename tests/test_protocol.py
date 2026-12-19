@@ -225,6 +225,44 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(hp["p_total"], "225W")
         self.assertEqual(parse_hpmode_reply("OK START mask=3"), {})
 
+    def test_v150_vesc_nonlinear_flux_observer_protocol(self) -> None:
+        self.assertEqual(FAULT_NAMES[14], "FLUX_LOCK")
+        self.assertEqual(SENSOR_NAMES[4], "FLUX")
+
+        # M1=FLUX (flags[5:4]=3 + board_flags bit8=0x0100), M2=SENSORLESS SMO (flags[5:4]=3, bit9=0)
+        ax1 = (4, 0, 3, 0x07 | (3 << 4), 1024, 320, 0, 400, 400, 0, 3200, 500, 6000, 6000, 0, 0, 88, 120)
+        ax2 = (4, 0, 3, 0x07 | (3 << 4), 2048, 300, 0, -400, -400, 0, -3000, 480, -6000, -6000, 0, 0, 90, -120)
+        payload = TELEM_STRUCT.pack(108, 25000, 24000, 250, 255, 0x0F | 0x0100, *ax1, *ax2)
+        pkt = unpack_telem_payload(payload, 2.0)
+        self.assertEqual(pkt.axes[0].sensor_type, 4)
+        self.assertTrue(pkt.axes[0].is_sensorless)
+        self.assertEqual(pkt.axes[1].sensor_type, 3)
+        self.assertTrue(pkt.axes[1].is_sensorless)
+
+        # Both axes FLUX (bit8 + bit9 = 0x0300)
+        payload_both = TELEM_STRUCT.pack(109, 25005, 24000, 250, 255, 0x0F | 0x0300, *ax1, *ax2)
+        pkt_both = unpack_telem_payload(payload_both, 2.1)
+        self.assertEqual(pkt_both.axes[0].sensor_type, 4)
+        self.assertEqual(pkt_both.axes[1].sensor_type, 4)
+
+        # Ensure non-sensorless axis never misdecodes as FLUX even if high bit were set
+        ax_enc = (4, 0, 3, 0x07 | (0 << 4), 1024, 200, 0, 100, 100, 0, 800, 150, 600, 600, 0, 0, 80, 0)
+        payload_enc = TELEM_STRUCT.pack(110, 25010, 24000, 250, 255, 0x0F | 0x0100, *ax_enc, *ax2)
+        pkt_enc = unpack_telem_payload(payload_enc, 2.2)
+        self.assertEqual(pkt_enc.axes[0].sensor_type, 0)
+        self.assertFalse(pkt_enc.axes[0].is_sensorless)
+
+        # Verify MOTORID v1.5 recommended flux observer fields parse cleanly
+        dn = parse_motor_id_event(
+            "EVENT ID_DONE M1 mode=FULL pp=7 pp_auto=0 pp_err=0.000 rs=0.1400 ls_mh=0.0173 "
+            "flux_mwb=0.9090 dt_ns=0.0 kv=866.5 kt=9.54 dir=1 zero=0.0000 cal_err=0.00 "
+            "rec_bw=400 rec_smo_g=2.8 rec_smo_i=0.60 rec_smo_rpm=1100 rec_smo_pll=35 "
+            "rec_flux_g=1.00 rec_flux_rpm=495 rec_flux_pll=60 qual=100 warn=0x00"
+        )
+        self.assertAlmostEqual(float(dn["rec_flux_g"]), 1.00, places=2)
+        self.assertAlmostEqual(float(dn["rec_flux_rpm"]), 495.0, places=1)
+        self.assertAlmostEqual(float(dn["rec_flux_pll"]), 60.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

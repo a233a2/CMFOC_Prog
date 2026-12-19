@@ -274,15 +274,18 @@ class CalibrationTab(QWidget):
             "SPI":        "SPI 有感",
             "ABZ":        "ABZ 有感",
             "SENSORLESS": "无感 SMO",
+            "FLUX":       "无感 磁链(VESC)",
             "UNKNOWN":    "待识别",
         }
-        both_smo = (self._sensor_mode[1] == "SENSORLESS") and (self._sensor_mode[2] == "SENSORLESS")
+        sl_modes = ("SENSORLESS", "FLUX")
+        both_smo = (self._sensor_mode[1] in sl_modes) and (self._sensor_mode[2] in sl_modes)
         any_abz = (self._sensor_mode[1] == "ABZ") or (self._sensor_mode[2] == "ABZ")
-        any_smo = (self._sensor_mode[1] == "SENSORLESS") or (self._sensor_mode[2] == "SENSORLESS")
+        any_smo = (self._sensor_mode[1] in sl_modes) or (self._sensor_mode[2] in sl_modes)
 
         for ax in (1, 2):
             m = self._sensor_mode[ax]
-            is_smo = (m == "SENSORLESS")
+            is_smo = (m in sl_modes)
+            sl_name = "无感磁链观测器" if m == "FLUX" else "无感 SMO"
             self._sw_sensor_lbl[ax].setText(f"M{ax} · {mode_labels.get(m, m)}")
 
             # 1) Anti-Cogging switch
@@ -293,7 +296,7 @@ class CalibrationTab(QWidget):
             if is_smo:
                 b_cog.setEnabled(False)
                 b_cog.setText("抗齿槽: 无感不适用")
-                b_cog.setToolTip(f"M{ax} 当前为无感 SMO 模式，无机械编码器，不支持 360° 空间齿槽查表补偿")
+                b_cog.setToolTip(f"M{ax} 当前为{sl_name}模式，无机械编码器，不支持 360° 空间齿槽查表补偿")
                 self._style_toggle_btn(b_cog, False, inapplicable=True)
             elif not self._cog_valid_hw[ax]:
                 b_cog.setEnabled(False)
@@ -315,7 +318,7 @@ class CalibrationTab(QWidget):
             if is_smo and not f_on:
                 b_fric.setEnabled(False)
                 b_fric.setText("摩擦前馈: 无感无需")
-                b_fric.setToolTip(f"M{ax} 为无感 SMO 模式，无需低速摩擦前馈补偿")
+                b_fric.setToolTip(f"M{ax} 为{sl_name}模式，无需低速摩擦前馈补偿")
                 self._style_toggle_btn(b_fric, False, inapplicable=True)
             else:
                 b_fric.setEnabled(True)
@@ -341,29 +344,29 @@ class CalibrationTab(QWidget):
             if hasattr(self, "_btn_cal"):
                 self._btn_cal[ax].setEnabled(not is_smo)
                 self._btn_cal[ax].setToolTip(
-                    f"M{ax} 当前为无感 SMO 模式，无需编码器 ALIGN 校准" if is_smo else f"执行 M{ax} 编码器双向极性与电角度零位校准"
+                    f"M{ax} 当前为{sl_name}模式，无需编码器 ALIGN 校准" if is_smo else f"执行 M{ax} 编码器双向极性与电角度零位校准"
                 )
             if hasattr(self, "_btn_cogcal"):
                 self._btn_cogcal[ax].setEnabled(not is_smo)
                 self._btn_cogcal[ax].setToolTip(
-                    f"M{ax} 为无感 SMO 模式，无机械角度反馈，不支持抗齿槽标定" if is_smo else f"执行 M{ax} 256-bin 双向 ILC 抗齿槽标定/精修"
+                    f"M{ax} 为{sl_name}模式，无机械角度反馈，不支持抗齿槽标定" if is_smo else f"执行 M{ax} 256-bin 双向 ILC 抗齿槽标定/精修"
                 )
             if hasattr(self, "_btn_friccal"):
                 self._btn_friccal[ax].setEnabled(not is_smo)
                 self._btn_friccal[ax].setToolTip(
-                    f"M{ax} 为无感 SMO 模式，不支持低速摩擦辨识" if is_smo else f"执行 M{ax} 10 点双向摩擦辨识"
+                    f"M{ax} 为{sl_name}模式，不支持低速摩擦辨识" if is_smo else f"执行 M{ax} 10 点双向摩擦辨识"
                 )
 
         if hasattr(self, "_btn_cal_all"):
             self._btn_cal_all.setEnabled(not any_smo)
             self._btn_cal_all.setToolTip(
-                "存在无感 SMO 轴，请单独校准有感轴" if any_smo else "双路同时执行编码器 ALIGN 校准"
+                "存在无感轴，请单独校准有感轴" if any_smo else "双路同时执行编码器 ALIGN 校准"
             )
 
         if hasattr(self, "_lbl_enc_hint"):
             if both_smo:
                 self._lbl_enc_hint.setText(
-                    "ℹ 当前 M1 / M2 均为无感 SMO 模式，无需编码器 ALIGN 与抗齿槽标定；如需补偿可前往「死区补偿（通用）」页。"
+                    "ℹ 当前 M1 / M2 均为无感模式（SMO / 磁链观测器），无需编码器 ALIGN 与抗齿槽标定；如需补偿可前往「死区补偿（通用）」页。"
                 )
                 self._lbl_enc_hint.setStyleSheet("color: #F59E0B; font-size: 12px;")
             elif any_abz:
@@ -373,12 +376,12 @@ class CalibrationTab(QWidget):
                 self._lbl_enc_hint.setStyleSheet("color: #67E8F9; font-size: 12px;")
             elif any_smo:
                 self._lbl_enc_hint.setText(
-                    "ℹ 检测到部分轴处于无感 SMO 模式，系统已自动禁用无感轴的编码器专属标定按钮，仅保留有感轴可操作。"
+                    "ℹ 检测到部分轴处于无感模式（SMO / 磁链观测器），系统已自动禁用无感轴的编码器专属标定按钮，仅保留有感轴可操作。"
                 )
                 self._lbl_enc_hint.setStyleSheet("color: #F59E0B; font-size: 12px;")
             else:
                 self._lbl_enc_hint.setText(
-                    "ℹ 本页功能适用于有感编码器（AS5600 / SPI / ABZ）；无感 SMO 模式电机无需执行此页操作。"
+                    "ℹ 本页功能适用于有感编码器（AS5600 / SPI / ABZ）；无感模式（SMO / 磁链观测器）电机无需执行此页操作。"
                 )
                 self._lbl_enc_hint.setStyleSheet("color: #94A3B8; font-size: 12px;")
 

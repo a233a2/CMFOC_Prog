@@ -214,7 +214,7 @@ class AxisControlCard(QFrame):
             self._quick_vals = [float(-q_hi), float(-q_lo), 0.0, float(q_lo), float(q_hi)]
         else:
             spn_lim = 50000.0
-            if self._last_stype == 3:
+            if self._last_stype in (3, 4):
                 sld_lim = 6000
                 self._quick_vals = [-3000.0, -1200.0, 0.0, 1200.0, 3000.0]
             else:
@@ -316,7 +316,7 @@ class AxisControlCard(QFrame):
 
     def _on_start(self) -> None:
         mode = self._cmb_mode.currentText()
-        if self._last_stype == 3 and mode in ("POS", "MIT", "OFF"):
+        if self._last_stype in (3, 4) and mode in ("POS", "MIT", "OFF"):
             self._cmb_mode.setCurrentText("SPEED")
             mode = "SPEED"
         self._send(f"MODE {self._ax} {mode}")
@@ -348,6 +348,10 @@ class AxisControlCard(QFrame):
         sname = SENSOR_NAMES.get(stype, "?")
         if stype == 3:
             cal_txt = "无感 SMO"
+            cal_cls = "PillOk"
+            self._btn_to_smo.setVisible(False)
+        elif stype == 4:
+            cal_txt = "无感 磁链 (VESC)"
             cal_cls = "PillOk"
             self._btn_to_smo.setVisible(False)
         else:

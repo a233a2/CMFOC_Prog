@@ -1,12 +1,12 @@
 # CMFOC_Prog1.0 — CMFOC3 Official Dual-Axis FOC Firmware & Python Studio
 
 [![Official Product Page](https://img.shields.io/badge/Official%20Page-a233a2.github.io%2FCMFOC-38BDF8?style=for-the-badge&logo=githubpages&logoColor=white)](https://a233a2.github.io/CMFOC/)
-[![Release v1.0.0](https://img.shields.io/badge/Release-CMFOC__Prog1.0%20(v1.0.0)-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.0.0)
+[![Release v1.5.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.5.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.5.0)
 
 > **Official Showcase Page:** [**https://a233a2.github.io/CMFOC/**](https://a233a2.github.io/CMFOC/) (Source repo: [`a233a2/CMFOC`](https://github.com/a233a2/CMFOC))  
-> **Official Release:** `CMFOC_Prog1.0` (`v1.0.0`, Unified Protocol `v1.0`)  
+> **Latest Release:** `CMFOC_Prog v1.5.0` (Unified Protocol `v1.0`)  
 > **Hardware Targets:** `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, live verified) & `CMFOC 3.1` (`GD32F527RMT7`, dual 32-bit hardware ABZ + SPI0 + I2C + CAN)  
-> **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` I2C / `SPI0` 14-bit / `ABZ` 32-bit)** & **Sensorless (`SMO + PLL`)** — including simultaneous mixed-mode operation!
+> **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` I2C / `SPI0` 14-bit / `ABZ` 32-bit)** & **Sensorless (`SMO + PLL` / `VESC Ortega Nonlinear Flux Observer + PLL`)** — including simultaneous mixed-mode operation!
 
 ---
 
@@ -18,6 +18,7 @@
   - **Per-Axis Sensored & Sensorless Feedback** (configurable live from CMFOC Studio):
     - **AS5600 I2C** (`I2C0`/`I2C1` concurrent 2 kHz + 9-clock bus recovery + critically-damped α-β Luenberger observer + low-lag 140 Hz `omega_fast` for MIT damping).
     - **Bidirectional Sensorless SMO + Normalized Quadrature PLL** (`foc_smo.c`): exact-exponential current observer (unconditionally stable for any `Rs`/`Ls`), d-axis I/f + virtual damper cage startup, bumpless blend, automatic zero-crossing reversal, and live-verified **`0.0° ~ 3.8°`** electrical tracking error vs physical encoder!
+    - **Bidirectional Sensorless Nonlinear Flux Observer (VESC Ortega + PLL)** (`foc_flux_obs.c`, `v1.5.0`): $\lambda^2$-normalized VESC Ortega magnetic flux observer with Bernard-Praly global-convergence clamp, adaptive low-duty gain floor (`gain_slow`), zero-lag instantaneous flux angle extraction, bidirectional 2nd-order angle-tracking PLL, and lower handoff speed!
     - **CMFOC 3.1 Dual 32-bit Hardware ABZ (`TIMER1`/`TIMER4` + Z EXTI)** & **Shared SPI0 14-bit (`MT6701`/`AS5048A`)**.
   - **5 Control Modes per axis**: `OPEN`, `TORQUE`, `SPEED`, `POS` (cascaded PD), `MIT` impedance.
   - **Phase 3 Advanced Compensation & Diagnostics**:
