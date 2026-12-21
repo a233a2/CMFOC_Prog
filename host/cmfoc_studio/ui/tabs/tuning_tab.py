@@ -665,6 +665,7 @@ class TuningTab(QWidget):
     def _read_all_ram(self) -> None:
         self._send("BOARD")
         self._send("HPMODE")
+        self._send("FBSOURCES")
         self._send("PARAMS ALL")
         self._send("PWMCFG")
 
@@ -878,6 +879,19 @@ class TuningTab(QWidget):
             except ValueError:
                 pass
             return
+        if line.startswith("FBSOURCE "):
+            kv = _parse_kv(line)
+            name = kv.get("name", "")
+            kind = kv.get("kind", "SENSORLESS")
+            hw_ok = kv.get("hw_ok", "1")
+            try:
+                fb_id = int(kv.get("id", "-1"))
+            except ValueError:
+                fb_id = -1
+            if fb_id >= 5 and hw_ok == "1" and name and self._cmb_sensor.findData(name) < 0:
+                tag = "无感" if kind == "SENSORLESS" else "有感"
+                self._cmb_sensor.addItem(f"自定义反馈源: {name} ({tag} · ID={fb_id})", name)
+            return
         if line.startswith("HPMODE ") or line.startswith("OK HPMODE "):
             self._apply_envelope_kv(_parse_kv(line))
             return
@@ -895,7 +909,11 @@ class TuningTab(QWidget):
             kv = _parse_kv(line)
             try:
                 if "sensor" in kv:
-                    idx = self._cmb_sensor.findData(kv["sensor"])
+                    sname = kv["sensor"]
+                    idx = self._cmb_sensor.findData(sname)
+                    if idx < 0 and sname:
+                        self._cmb_sensor.addItem(f"自定义反馈源: {sname}", sname)
+                        idx = self._cmb_sensor.findData(sname)
                     if idx >= 0:
                         self._cmb_sensor.setCurrentIndex(idx)
                 if "pp" in kv:

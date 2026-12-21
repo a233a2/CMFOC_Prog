@@ -20,8 +20,9 @@ static void can_cb_enable(unsigned idx)
     const float mit_p_init = (float)(foc_observer_pos_deg_rel(&ax->obs) * (double)FOC_DEG_TO_RAD);
     __disable_irq();
     const bool is_sl = sensor_type_is_sensorless(ax->cfg.sensor_type);
+    const bool can_pos = sensor_type_supports_pos_mit(ax->cfg.sensor_type);
     const bool sensor_ok = is_sl
-        ? ((ax->cmd.mode == MODE_SPEED) || (ax->cmd.mode == MODE_TORQUE) || (ax->cmd.mode == MODE_OPEN))
+        ? (can_pos || (ax->cmd.mode == MODE_SPEED) || (ax->cmd.mode == MODE_TORQUE) || (ax->cmd.mode == MODE_OPEN))
         : (ax->obs.valid && ax->obs.calibrated);
     if ((g_board.ax[idx].state == AXIS_READY) && g_board.fault_pin &&
         app_bus_ready_ok(g_board.bus_mv) && sensor_ok) {

@@ -14,6 +14,8 @@ void app_cli_reply_params(unsigned axis_idx);
 void app_cli_reply_can_show(void);
 void app_cli_reply_comp(unsigned axis_idx);
 void app_cli_reply_encdiag(void);
+void app_cli_reply_fbsources(void);
+void app_cli_reply_fbparams(unsigned axis_idx);
 void app_cli_reply_help(void);
 
 #endif /* APP_CLI_REPLY_H */

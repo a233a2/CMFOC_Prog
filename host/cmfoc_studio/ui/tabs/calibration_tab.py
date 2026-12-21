@@ -275,9 +275,11 @@ class CalibrationTab(QWidget):
             "ABZ":        "ABZ 有感",
             "SENSORLESS": "无感 SMO",
             "FLUX":       "无感 磁链(VESC)",
+            "USER_SL":    "自定义无感",
+            "USER_ENC":   "自定义编码器",
             "UNKNOWN":    "待识别",
         }
-        sl_modes = ("SENSORLESS", "FLUX")
+        sl_modes = ("SENSORLESS", "FLUX", "USER_SL")
         both_smo = (self._sensor_mode[1] in sl_modes) and (self._sensor_mode[2] in sl_modes)
         any_abz = (self._sensor_mode[1] == "ABZ") or (self._sensor_mode[2] == "ABZ")
         any_smo = (self._sensor_mode[1] in sl_modes) or (self._sensor_mode[2] in sl_modes)
@@ -285,7 +287,7 @@ class CalibrationTab(QWidget):
         for ax in (1, 2):
             m = self._sensor_mode[ax]
             is_smo = (m in sl_modes)
-            sl_name = "无感磁链观测器" if m == "FLUX" else "无感 SMO"
+            sl_name = "无感磁链观测器" if m == "FLUX" else ("自定义无感算法" if m == "USER_SL" else "无感 SMO")
             self._sw_sensor_lbl[ax].setText(f"M{ax} · {mode_labels.get(m, m)}")
 
             # 1) Anti-Cogging switch

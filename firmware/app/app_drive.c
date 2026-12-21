@@ -10,6 +10,7 @@
 #include "enc_spi.h"
 #include "foc_axis.h"
 #include "foc_comp.h"
+#include "foc_feedback.h"
 #include "foc_stepcap.h"
 #include "sensor_iface.h"
 
@@ -315,10 +316,10 @@ void app_drive_poll_2k(void)
     }
     for (unsigned i = 0U; i < 2U; ++i) {
         const uint8_t st = g_drv[i].foc.cfg.sensor_type;
-        if (st == (uint8_t)SENSOR_ABZ_ENC) {
-            ok[i] = enc_abz_read_12b(i, g_drv[i].foc.cfg.abz_cpr, &raw[i]);
-        } else if (st == (uint8_t)SENSOR_SPI_MAG) {
-            ok[i] = enc_spi_read_12b(i, &raw[i]);
+        if (st == (uint8_t)SENSOR_AS5600_I2C) { continue; }
+        const foc_fb_ops_t *fb = foc_fb_get(st);
+        if ((fb != NULL) && (fb->kind == FOC_FB_KIND_ENCODER) && (fb->read_enc_2k != NULL)) {
+            ok[i] = fb->read_enc_2k((uint8_t)i, &g_drv[i].foc.cfg, &raw[i]);
         }
     }
 

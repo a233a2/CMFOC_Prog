@@ -5,6 +5,7 @@
 
 #include "bsp_board.h"
 #include "foc_comp.h"
+#include "foc_feedback.h"
 #include "foc_math.h"
 #include "foc_observer.h"
 #include "foc_stepcap.h"
@@ -95,24 +96,24 @@ void foc_axis_init(foc_axis_t *ax, uint8_t axis_idx)
     ax->cmd.open_rpm  = FOC_DEF_OPEN_RPM;
 
     ax->fast.dir = 1;
+    foc_fb_bind_axis(axis_idx, ax);
 }
 
 void foc_axis_reset_controllers(foc_axis_t *ax)
 {
-    ax->id_int       = 0.0f;
-    ax->iq_int       = 0.0f;
-    ax->spd_int      = 0.0f;
-    ax->iq_cmd       = 0.0f;
-    ax->fast.iq_cmd  = 0.0f;
-    const bool is_smo  = (ax->cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
-    const bool is_flux = (ax->cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
-    ax->spd_ref_rads = (is_smo || is_flux) ? 0.0f : ax->obs.omega_filt;
-    ax->open_theta_e = 0.0f;
-    ax->run_ticks    = 0U;
-    if (is_smo) {
-        foc_smo_reset(&ax->smo, &ax->cfg, ax->cmd.target_rpm);
-    } else if (is_flux) {
-        foc_flux_obs_reset(&ax->flux_obs, &ax->cfg, ax->cmd.target_rpm);
+    ax->id_int          = 0.0f;
+    ax->iq_int          = 0.0f;
+    ax->spd_int         = 0.0f;
+    ax->iq_cmd          = 0.0f;
+    ax->fast.iq_cmd     = 0.0f;
+    ax->fb_blend_seeded = 0U;
+    const foc_fb_ops_t *fb = foc_fb_get(ax->cfg.sensor_type);
+    const bool is_sl       = (fb != NULL) && (fb->kind == FOC_FB_KIND_SENSORLESS);
+    ax->spd_ref_rads       = is_sl ? 0.0f : ax->obs.omega_filt;
+    ax->open_theta_e       = 0.0f;
+    ax->run_ticks          = 0U;
+    if ((fb != NULL) && (fb->reset != NULL)) {
+        fb->reset(ax->axis_idx, &ax->cfg, ax->cmd.target_rpm);
     }
 }
 
@@ -157,9 +158,8 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
     const foc_command_t *cmd = &ax->cmd;
     foc_observer_t *e = &ax->obs;
 
-    const bool is_smo        = (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
-    const bool is_flux       = (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
-    const bool is_sensorless = is_smo || is_flux;
+    const foc_fb_ops_t *fb = foc_fb_get(cfg->sensor_type);
+    const bool is_sensorless = (fb != NULL) && (fb->kind == FOC_FB_KIND_SENSORLESS);
 
     /* Always tick physical observer if present (for shadow ground-truth in sensorless mode),
      * but never trip FAULT_ENC_LOSS during bootstrap (AXIS_BOOTSTRAP), sensorless, OPEN,
@@ -182,48 +182,40 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
         return obs_fault;
     }
 
-    float   rpm_now   = 0.0f;
-    double  pos_deg   = 0.0;
-    float   omega_m   = 0.0f;
-    uint8_t obs_stage = 0U;
-    int8_t  obs_dir   = 1;
+    float               rpm_now   = 0.0f;
+    double              pos_deg   = 0.0;
+    float               omega_m   = 0.0f;
+    uint8_t             obs_stage = 0U;
+    int8_t              obs_dir   = 1;
+    foc_fb_outer_snap_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.dir          = 1;
+    snap.spd_kp_scale = 1.0f;
+    snap.spd_ki_scale = 1.0f;
 
     if (is_sensorless) {
         const float pp = (float)((cfg->pole_pairs > 0U) ? cfg->pole_pairs : 1U);
-        int32_t turns = 0;
-        float   th_e  = 0.0f;
-        float   emf_v = 0.0f;
-        float   lam_wb = 0.0f;
         const uint32_t pm = __get_PRIMASK();
         __disable_irq();
-        if (is_smo) {
-            omega_m   = ax->smo.omega_m_filt;
-            obs_stage = ax->smo.stage;
-            obs_dir   = ax->smo.dir;
-            turns     = ax->smo.elec_turns;
-            th_e      = ax->smo.theta_est;
-            emf_v     = ax->smo.emf_mag;
-        } else {
-            omega_m   = ax->flux_obs.omega_m_filt;
-            obs_stage = ax->flux_obs.stage;
-            obs_dir   = ax->flux_obs.dir;
-            turns     = ax->flux_obs.elec_turns;
-            th_e      = ax->flux_obs.theta_est;
-            lam_wb    = ax->flux_obs.flux_mag;
+        if (fb->snapshot_2k != NULL) {
+            fb->snapshot_2k(ax->axis_idx, cfg, &snap);
         }
         __set_PRIMASK(pm);
 
+        omega_m          = snap.omega_m_filt;
+        obs_stage        = snap.stage;
+        obs_dir          = (snap.dir < 0) ? -1 : 1;
         rpm_now          = omega_m * FOC_RADS_TO_RPM;
-        pos_deg          = ((double)turns * 360.0 + (double)th_e * (double)FOC_RAD_TO_DEG) / (double)pp;
+        pos_deg          = ((double)snap.elec_turns * 360.0 + (double)snap.theta_est * (double)FOC_RAD_TO_DEG) / (double)pp;
         t->smo_stage     = (uint32_t)obs_stage;
-        t->smo_emf_mv    = is_smo ? foc_round_i32(emf_v * 1000.0f) : 0;
-        t->flux_lam_uwb  = is_flux ? foc_round_i32(lam_wb * 1.0e6f) : 0;
+        t->smo_emf_mv    = snap.diag_emf_mv;
+        t->flux_lam_uwb  = snap.diag_flux_uwb;
         /* When no physical encoder is attached, synthesize virtual 12-bit mechanical count
          * so Studio's Vector Rotor Dial rotates smoothly in pure sensorless mode! */
         const float mech_est = foc_wrap_2pi((float)(pos_deg * (double)FOC_DEG_TO_RAD));
         const uint32_t virt_raw = (uint32_t)(mech_est * (4096.0f / FOC_TWO_PI)) & 0x0FFFU;
         t->enc_raw       = e->valid ? e->raw : virt_raw;
-        t->enc_valid     = (bridge_active && (obs_stage >= (uint8_t)SMO_BLEND)) ? 1U : (e->valid ? 1U : 0U);
+        t->enc_valid     = (bridge_active && (obs_stage >= (uint8_t)FOC_FB_STAGE_BLEND)) ? 1U : (e->valid ? 1U : 0U);
         t->enc_cal       = 1U;
         t->enc_dir       = e->valid ? e->dir : 1;
         t->enc_zero_mrad = e->valid ? foc_round_i32(e->elec_zero * 1000.0f) : 0;
@@ -261,13 +253,15 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
 
     if (bridge_active && (t->state == AXIS_RUN) && is_sensorless &&
         (cmd->mode != MODE_OPEN) && (cmd->mode != MODE_OFF)) {
-        const float ho_rpm   = is_smo ? cfg->smo_handoff_rpm : cfg->flux_handoff_rpm;
-        const float istart   = is_smo ? cfg->smo_i_start_a   : cfg->flux_i_start_a;
-        const float min_rpm  = is_smo ? fmaxf(0.55f * ho_rpm, 50.0f) : fmaxf(0.45f * ho_rpm, 20.0f);
+        const float ho_rpm   = snap.handoff_rpm;
+        const float istart   = snap.i_start_a;
+        const float min_rpm  = fmaxf(snap.min_rpm, 0.0f);
         const float dir_f    = (float)obs_dir;
-        if (obs_stage < (uint8_t)SMO_BLEND) {
+        const bool  can_pos  = ((fb->caps & FOC_FB_CAP_POS_MIT) != 0U);
+        if (obs_stage < (uint8_t)FOC_FB_STAGE_BLEND) {
             /* Pre-seed speed PI smoothly before blend handoff */
-            ax->spd_ref_rads = omega_m;
+            ax->fb_blend_seeded = 0U;
+            ax->spd_ref_rads    = omega_m;
             if (cmd->mode == MODE_TORQUE) {
                 ax->iq_cmd  = foc_clipf(cmd->target_iq_a, -iq_lim, iq_lim);
                 ax->spd_int = ax->iq_cmd;
@@ -278,46 +272,61 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
             }
             t->rpm_ref_c10 = foc_round_i32(dir_f * ho_rpm * 10.0f);
         } else if (cmd->mode == MODE_TORQUE) {
-            ax->iq_cmd       = foc_clipf(cmd->target_iq_a, -iq_lim, iq_lim);
-            ax->spd_ref_rads = omega_m;
-            ax->spd_int      = ax->iq_cmd;
-            t->rpm_ref_c10   = t->rpm_c10;
+            ax->fb_blend_seeded = 0U;
+            ax->iq_cmd          = foc_clipf(cmd->target_iq_a, -iq_lim, iq_lim);
+            ax->spd_ref_rads    = omega_m;
+            ax->spd_int         = ax->iq_cmd;
+            t->rpm_ref_c10      = t->rpm_c10;
+        } else if ((cmd->mode == MODE_MIT) && can_pos) {
+            /* Zero-speed capable sensorless MIT impedance mode (e.g. HFI) */
+            ax->fb_blend_seeded = 0U;
+            const float pos_rad = (float)(pos_deg * (double)FOC_DEG_TO_RAD);
+            const float pos_err = cmd->mit_p_des - pos_rad;
+            const float vel_err = cmd->mit_v_des - omega_m;
+            const float tau_cmd = cmd->mit_kp * pos_err + cmd->mit_kd * vel_err + cmd->mit_t_ff;
+            const float kt      = foc_config_kt(cfg);
+            ax->iq_cmd          = foc_clipf(tau_cmd / kt, -iq_lim, iq_lim);
+            ax->spd_ref_rads    = cmd->mit_v_des;
+            ax->spd_int         = ax->iq_cmd;
+            t->rpm_ref_c10      = foc_round_i32(cmd->mit_v_des * FOC_RADS_TO_RPM * 10.0f);
+            t->pos_ref_cdeg     = foc_round_i32(cmd->mit_p_des * FOC_RAD_TO_DEG * 100.0f);
         } else {
-            /* Sensorless closed-loop SPEED mode with automatic zero-crossing reversal */
-            float desired_rpm = foc_clipf(cmd->target_rpm, -max_cmd_rpm, max_cmd_rpm);
-            if (obs_stage == (uint8_t)SMO_BLEND) {
-                /* Hold handoff speed cleanly during blend */
-                desired_rpm = dir_f * ho_rpm;
-                if (is_smo) {
-                    if (!ax->smo.blend_seeded_outer) {
-                        ax->spd_ref_rads           = omega_m;
-                        ax->smo.blend_seeded_outer = 1U;
+            /* Sensorless closed-loop SPEED (or POS when FOC_FB_CAP_POS_MIT is set) */
+            float desired_rpm;
+            if ((cmd->mode == MODE_POS) && can_pos) {
+                const float pos_err_rad = (float)((double)cmd->target_pos_deg - pos_deg) * FOC_DEG_TO_RAD;
+                const float vmax        = foc_clipf(cfg->pos_max_rpm, 5.0f, max_cmd_rpm) * FOC_RPM_TO_RADS;
+                const float raw_vel_cmd = cfg->pos_kp * pos_err_rad - cfg->pos_kd * omega_m;
+                desired_rpm             = foc_clipf(raw_vel_cmd, -vmax, vmax) * FOC_RADS_TO_RPM;
+                ax->fb_blend_seeded     = 0U;
+            } else {
+                desired_rpm = foc_clipf(cmd->target_rpm, -max_cmd_rpm, max_cmd_rpm);
+                if (obs_stage == (uint8_t)FOC_FB_STAGE_BLEND) {
+                    /* Hold handoff speed cleanly during blend */
+                    desired_rpm = dir_f * ho_rpm;
+                    if (!ax->fb_blend_seeded) {
+                        ax->spd_ref_rads    = omega_m;
+                        ax->fb_blend_seeded = 1U;
                     }
                 } else {
-                    if (!ax->flux_obs.blend_seeded_outer) {
-                        ax->spd_ref_rads                = omega_m;
-                        ax->flux_obs.blend_seeded_outer = 1U;
-                    }
-                }
-            } else {
-                /* Closed-loop: detect requested direction reversal */
-                if ((desired_rpm * dir_f) < -min_rpm) {
-                    if (fabsf(rpm_now) <= (min_rpm * 1.10f)) {
-                        const uint32_t pm = __get_PRIMASK();
-                        __disable_irq();
-                        if (is_smo) {
-                            foc_smo_request_reversal(&ax->smo, cfg, (desired_rpm < 0.0f) ? -1 : 1);
-                        } else {
-                            foc_flux_obs_request_reversal(&ax->flux_obs, cfg, (desired_rpm < 0.0f) ? -1 : 1);
+                    ax->fb_blend_seeded = 0U;
+                    if (min_rpm > 0.0f) {
+                        /* Closed-loop: detect requested direction reversal */
+                        if ((desired_rpm * dir_f) < -min_rpm) {
+                            if ((fabsf(rpm_now) <= (min_rpm * 1.10f)) && (fb->request_reversal != NULL)) {
+                                const uint32_t pm = __get_PRIMASK();
+                                __disable_irq();
+                                fb->request_reversal(ax->axis_idx, cfg, (desired_rpm < 0.0f) ? -1 : 1);
+                                __set_PRIMASK(pm);
+                                desired_rpm = 0.0f;
+                            } else {
+                                desired_rpm = dir_f * (min_rpm * 0.85f);
+                            }
+                        } else if (fabsf(desired_rpm) < min_rpm) {
+                            /* Keep above minimum observability speed while running */
+                            desired_rpm = dir_f * min_rpm;
                         }
-                        __set_PRIMASK(pm);
-                        desired_rpm = 0.0f;
-                    } else {
-                        desired_rpm = dir_f * (min_rpm * 0.85f);
                     }
-                } else if (fabsf(desired_rpm) < min_rpm) {
-                    /* Keep above minimum observability speed while running */
-                    desired_rpm = dir_f * min_rpm;
                 }
             }
 
@@ -330,13 +339,11 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
 
             const float ref_rpm = ax->spd_ref_rads * FOC_RADS_TO_RPM;
             const float spd_err = ax->spd_ref_rads - omega_m;
-            /* Match speed PI bandwidth to observer PLL:
-             * SMO uses conservative 0.40/0.15 + unidirectional clamp (22 Hz BEMF PLL);
-             * VESC Flux Observer has zero BEMF LPF lag -> 0.65/0.30 + regen braking above 1.5*min_rpm! */
-            const float kp_s    = (is_smo ? 0.40f : 0.65f) * cfg->spd_kp;
-            const float ki_s    = (is_smo ? 0.15f : 0.30f) * cfg->spd_ki;
-            const bool allow_brake = is_flux && (obs_stage == (uint8_t)FLUX_CLOSED) &&
-                                     (fabsf(rpm_now) > (1.50f * min_rpm));
+            const float kp_s    = ((snap.spd_kp_scale > 0.0f) ? snap.spd_kp_scale : 1.0f) * cfg->spd_kp;
+            const float ki_s    = ((snap.spd_ki_scale > 0.0f) ? snap.spd_ki_scale : 1.0f) * cfg->spd_ki;
+            const bool allow_brake = ((fb->caps & FOC_FB_CAP_REGEN_BRAKE) != 0U) &&
+                                     (obs_stage == (uint8_t)FOC_FB_STAGE_CLOSED) &&
+                                     ((min_rpm <= 0.0f) || (fabsf(rpm_now) > (1.50f * min_rpm)));
             const float iq_lo   = allow_brake ? -iq_lim : ((obs_dir > 0) ? 0.0f : -iq_lim);
             const float iq_hi   = allow_brake ?  iq_lim : ((obs_dir > 0) ? iq_lim : 0.0f);
             const float p_term  = kp_s * spd_err;
@@ -506,11 +513,17 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     const float ia = iu;
     const float ib = (iu + 2.0f * iv) * FOC_INV_SQRT3;
 
-    float theta_e      = 0.0f;
-    float omega_e      = 0.0f;
-    float id_ref       = 0.0f;
-    float iq_ref       = 0.0f;
-    bool  voltage_open = false;
+    const foc_fb_ops_t  *fb  = foc_fb_get(cfg->sensor_type);
+    const bool           is_sl = (fb != NULL) && (fb->kind == FOC_FB_KIND_SENSORLESS);
+
+    float   theta_e      = 0.0f;
+    float   omega_e      = 0.0f;
+    float   id_ref       = 0.0f;
+    float   iq_ref       = 0.0f;
+    float   vd_inj       = 0.0f;
+    float   vq_inj       = 0.0f;
+    uint8_t sl_stage     = (uint8_t)FOC_FB_STAGE_IDLE;
+    bool    voltage_open = false;
 
     if (t->state == AXIS_MOTOR_ID) {
         float va = 0.0f, vb = 0.0f;
@@ -638,18 +651,34 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
         } else if ((t->state == AXIS_RUN) && (cmd->mode == MODE_OFF)) {
             duty->u = duty->v = duty->w = 0.5f;
             return FAULT_NONE;
-        } else if ((t->state == AXIS_RUN) && sensor_type_is_sensorless(cfg->sensor_type)) {
-            const bool is_smo    = (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO);
+        } else if ((t->state == AXIS_RUN) && is_sl) {
             const float th_scale = (ax->axis_idx < 2U) ? g_bsp_thermal_scale[ax->axis_idx] : 1.0f;
             const float iq_lim   = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A) * th_scale;
-            const axis_fault_t sl_flt = is_smo
-                ? foc_smo_step_20k(&ax->smo, cfg, cmd, ia, ib, ax->fast.iq_cmd, iq_lim,
-                                   &theta_e, &omega_e, &id_ref, &iq_ref)
-                : foc_flux_obs_step_20k(&ax->flux_obs, cfg, cmd, ia, ib, vbus, ax->fast.iq_cmd, iq_lim,
-                                        &theta_e, &omega_e, &id_ref, &iq_ref);
+            const foc_fb_step_in_t fb_in = {
+                .cfg          = cfg,
+                .cmd          = cmd,
+                .ia           = ia,
+                .ib           = ib,
+                .vbus         = vbus,
+                .iq_outer_cmd = ax->fast.iq_cmd,
+                .iq_lim       = iq_lim
+            };
+            foc_fb_step_out_t fb_out;
+            memset(&fb_out, 0, sizeof(fb_out));
+            const axis_fault_t sl_flt = (fb->step_20k != NULL)
+                ? fb->step_20k(ax->axis_idx, &fb_in, &fb_out)
+                : FAULT_FB_LOCK;
             if (sl_flt != FAULT_NONE) {
                 return sl_flt;
             }
+            theta_e  = fb_out.theta_e;
+            omega_e  = fb_out.omega_e;
+            id_ref   = fb_out.id_ref;
+            iq_ref   = fb_out.iq_ref;
+            vd_inj   = fb_out.vd_inj;
+            vq_inj   = fb_out.vq_inj;
+            sl_stage = fb_out.stage;
+
             /* Optional shadow ground-truth angle diff vs physical encoder (diagnostics only!) */
             const foc_fast_link_t *fl = &ax->fast;
             if (fl->valid && fl->calibrated) {
@@ -658,8 +687,7 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
                                            foc_clipf(cfg->enc_lag_us, 0.0f, 1500.0f) * 1.0e-6f;
                 const float mech_now     = fl->frac_rad + fl->pll_omega * dt_extrap;
                 const float th_enc       = foc_wrap_pi((float)fl->dir * pp * mech_now + fl->elec_zero);
-                const float obs_theta    = is_smo ? ax->smo.theta_est : ax->flux_obs.theta_est;
-                t->smo_err_mrad          = (int32_t)(1000.0f * foc_wrap_pi(obs_theta - th_enc));
+                t->smo_err_mrad          = (int32_t)(1000.0f * foc_wrap_pi(fb_out.theta_est - th_enc));
             } else {
                 t->smo_err_mrad = 0;
             }
@@ -731,7 +759,9 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
         const float err_d = id_ref - id;
         const float err_q = iq_ref - iq;
 
-        const bool  ff_ok = ((t->state == AXIS_RUN) && !sensor_type_is_sensorless(cfg->sensor_type)) ||
+        const bool  ff_ok = ((t->state == AXIS_RUN) &&
+                             (!is_sl || (((fb->caps & FOC_FB_CAP_CLOSED_FF) != 0U) &&
+                                         (sl_stage == (uint8_t)FOC_FB_STAGE_CLOSED)))) ||
                             (t->state == AXIS_COG_CAL) ||
                             (t->state == AXIS_FRIC_CAL) || (t->state == AXIS_STEP_CAP);
         const float ff    = (cfg->ff_enable && ff_ok) ? 1.0f : 0.0f;
@@ -741,12 +771,11 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
         /* Low-R sensorless open-loop I/f hybrid passive damping:
          * Stiff d-axis locks synchronous flux while soft ~8 Hz q-axis preserves natural stator-R
          * electromagnetic damping so ultra-low-R / 2000+ KV rotors never hunt or slip before BLEND! */
-        const uint8_t sl_stage = (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO)
-                                 ? ax->smo.stage : ax->flux_obs.stage;
-        const bool smo_if_damp = (t->state == AXIS_RUN) &&
-                                 sensor_type_is_sensorless(cfg->sensor_type) &&
+        const bool smo_if_damp = (t->state == AXIS_RUN) && is_sl &&
+                                 ((fb->caps & FOC_FB_CAP_LOW_R_IF_DAMP) != 0U) &&
                                  (cfg->rs_ohm < 1.0f) &&
-                                 ((sl_stage == (uint8_t)SMO_RAMP) || (sl_stage == (uint8_t)SMO_ACQ));
+                                 ((sl_stage == (uint8_t)FOC_FB_STAGE_RAMP) ||
+                                  (sl_stage == (uint8_t)FOC_FB_STAGE_ACQ));
         float kp_q = kp_i;
         float ki_q = ki_i;
         if (smo_if_damp) {
@@ -770,6 +799,18 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
         } else {
             ax->id_int = foc_clipf(trial_id, -v_max, v_max);
             ax->iq_int = foc_clipf(trial_iq, -v_max, v_max);
+        }
+
+        /* Optional carrier voltage injection (e.g. pulsating HFI) from custom feedback source */
+        if ((vd_inj != 0.0f) || (vq_inj != 0.0f)) {
+            vd += vd_inj;
+            vq += vq_inj;
+            const float vi_norm = sqrtf(vd * vd + vq * vq);
+            if (vi_norm > v_max) {
+                const float ki = v_max / vi_norm;
+                vd *= ki;
+                vq *= ki;
+            }
         }
     }
 
@@ -801,12 +842,8 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     float va              = vd * c_out - vq * s_out;
     float vb              = vd * s_out + vq * c_out;
     /* Record true motor terminal alpha-beta voltage for sensorless observers before deadtime FF */
-    if (t->state == AXIS_RUN) {
-        if (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SMO) {
-            foc_smo_record_voltage_20k(&ax->smo, va, vb);
-        } else if (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX) {
-            foc_flux_obs_record_voltage_20k(&ax->flux_obs, va, vb);
-        }
+    if ((t->state == AXIS_RUN) && is_sl && (fb->record_voltage_20k != NULL)) {
+        fb->record_voltage_20k(ax->axis_idx, va, vb);
     }
     if ((t->state != AXIS_DT_CAL) && (t->state != AXIS_ENC_CAL)) {
         foc_dt_compensate_ab(cfg, iu, iv, vbus, &va, &vb);
@@ -838,7 +875,7 @@ const char *foc_fault_name(uint32_t f)
         "NONE", "CLOCK", "ADC_OFFSET", "ADC_TIMEOUT", "TIMING",
         "BUS_RANGE", "DRIVER_BKIN", "OVERCURRENT", "OVERTEMP",
         "ENC_LOSS", "ENC_CAL", "OVERSPEED", "SMO_LOCK", "OVERPOWER",
-        "FLUX_LOCK"
+        "FLUX_LOCK", "FB_LOCK"
     };
     return (f < (sizeof(names) / sizeof(names[0]))) ? names[f] : "?";
 }

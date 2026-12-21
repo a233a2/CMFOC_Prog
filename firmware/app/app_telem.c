@@ -87,6 +87,8 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
     const bool thermal_derating = (g_bsp_thermal_scale[0] < 0.995f) || (g_bsp_thermal_scale[1] < 0.995f);
     const bool m1_flux = (g_drv[0].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
     const bool m2_flux = (g_drv[1].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
+    const bool m1_user = (g_drv[0].foc.cfg.sensor_type >= (uint8_t)SENSOR_USER_BASE);
+    const bool m2_user = (g_drv[1].foc.cfg.sensor_type >= (uint8_t)SENSOR_USER_BASE);
     p->board_flags = (uint16_t)(
         (g_board.fault_pin   ? 0x0001U : 0x0000U) |
         (g_flash_loaded      ? 0x0002U : 0x0000U) |
@@ -96,7 +98,9 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
         ((BSP_HP_MODE != 0U) ? 0x0020U : 0x0000U) |
         (thermal_derating    ? 0x0040U : 0x0000U) |
         (m1_flux             ? 0x0100U : 0x0000U) |
-        (m2_flux             ? 0x0200U : 0x0000U));
+        (m2_flux             ? 0x0200U : 0x0000U) |
+        (m1_user             ? 0x0400U : 0x0000U) |
+        (m2_user             ? 0x0800U : 0x0000U));
 
     for (unsigned i = 0U; i < 2U; ++i) {
         axis_telem_t a;
@@ -109,8 +113,14 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
         dst->mode  = (uint8_t)a.mode;
         const bool comp_on = (g_drv[i].foc.cog.valid && (cfg->cog_gain > 0.001f)) ||
                              (cfg->fric_en != 0U) || (cfg->dt_en != 0U);
-        const uint8_t stype_wire = (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX)
-                                   ? 3U : (cfg->sensor_type & 0x03U);
+        uint8_t stype_wire;
+        if (cfg->sensor_type >= (uint8_t)SENSOR_USER_BASE) {
+            stype_wire = sensor_type_is_sensorless(cfg->sensor_type) ? 3U : 0U;
+        } else if (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX) {
+            stype_wire = 3U;
+        } else {
+            stype_wire = cfg->sensor_type & 0x03U;
+        }
         dst->flags = (uint8_t)(
             (a.bridge_on ? 0x01U : 0x00U) |
             (a.enc_valid ? 0x02U : 0x00U) |

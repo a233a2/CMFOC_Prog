@@ -354,6 +354,10 @@ class AxisControlCard(QFrame):
             cal_txt = "无感 磁链 (VESC)"
             cal_cls = "PillOk"
             self._btn_to_smo.setVisible(False)
+        elif stype == 5:
+            cal_txt = "自定义无感算法"
+            cal_cls = "PillOk"
+            self._btn_to_smo.setVisible(False)
         else:
             if not a.enc_ok:
                 st_tag = "无编码器"

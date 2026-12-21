@@ -263,6 +263,22 @@ class TestProtocols(unittest.TestCase):
         self.assertAlmostEqual(float(dn["rec_flux_rpm"]), 495.0, places=1)
         self.assertAlmostEqual(float(dn["rec_flux_pll"]), 60.0, places=1)
 
+    def test_v160_user_feedback_plugin_protocol(self) -> None:
+        self.assertEqual(FAULT_NAMES[15], "FB_LOCK")
+        self.assertEqual(SENSOR_NAMES[5], "USER_SL")
+        self.assertEqual(SENSOR_NAMES[6], "USER_ENC")
+
+        # M1=USER_SL (flags[5:4]=3 + board_flags bit10=0x0400),
+        # M2=USER_ENC (flags[5:4]=0 + board_flags bit11=0x0800)
+        ax1 = (4, 0, 3, 0x07 | (3 << 4), 1024, 320, 0, 350, 350, 0, 2900, 420, 4500, 4500, 0, 0, 86, 110)
+        ax2 = (4, 0, 4, 0x07 | (0 << 4), 2048, 220, 0, 120, 120, 0, 900, 180, 600, 600, 9000, 9000, 74, 210)
+        payload = TELEM_STRUCT.pack(201, 30000, 24000, 250, 255, 0x0F | 0x0400 | 0x0800, *ax1, *ax2)
+        pkt = unpack_telem_payload(payload, 3.0)
+        self.assertEqual(pkt.axes[0].sensor_type, 5)
+        self.assertTrue(pkt.axes[0].is_sensorless)
+        self.assertEqual(pkt.axes[1].sensor_type, 6)
+        self.assertFalse(pkt.axes[1].is_sensorless)
+
 
 if __name__ == "__main__":
     unittest.main()

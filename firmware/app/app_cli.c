@@ -159,9 +159,11 @@ static void handle_cli(char *cmd, uint32_t now_ms)
                 return;
             }
             const ctrl_mode_t m  = g_drv[i].foc.cmd.mode;
-            const bool is_sl     = sensor_type_is_sensorless(g_drv[i].foc.cfg.sensor_type);
+            const uint8_t stype  = g_drv[i].foc.cfg.sensor_type;
+            const bool is_sl     = sensor_type_is_sensorless(stype);
+            const bool can_pos   = sensor_type_supports_pos_mit(stype);
             if (is_sl) {
-                if ((m == MODE_POS) || (m == MODE_MIT)) {
+                if (((m == MODE_POS) || (m == MODE_MIT)) && !can_pos) {
                     (void)snprintf(reply, sizeof(reply),
                         "ERR M%u SENSORLESS_NEEDS_SPEED_OR_TORQUE (not %s)\r\n",
                         i + 1U, foc_mode_name((uint32_t)m));

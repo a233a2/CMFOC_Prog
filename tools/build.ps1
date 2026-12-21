@@ -32,6 +32,7 @@ $srcDirs = @(
     'bsp',
     'devices',
     'foc',
+    'user_algos',
     'protocol',
     'Startup',
     'Drivers\GD32F527\Source'
@@ -50,7 +51,7 @@ foreach ($rel in $srcDirs) {
 if ($sources.Count -eq 0) { throw "No source files found under $fw" }
 
 $incDirs = @(
-    'app', 'bsp', 'devices', 'foc', 'protocol',
+    'app', 'bsp', 'devices', 'foc', 'user_algos', 'protocol',
     'Drivers\CMSIS\Include',
     'Drivers\CMSIS\GD32F527\Include',
     'Drivers\GD32F527\Include'

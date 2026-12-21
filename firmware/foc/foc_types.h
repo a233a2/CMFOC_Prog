@@ -65,6 +65,9 @@
 #define FOC_DEF_FLUX_PLL_BW_HZ   40.0f      /* Bidirectional angle-tracking PLL bandwidth [Hz] */
 #define FOC_DEF_FLUX_GAIN_SLOW   0.20f      /* Low-duty adaptive gain floor [0.05..1.0] */
 
+/* ---- Phase 6 User-Registered Feedback Source Generic Parameter Bank ----- */
+#define FOC_FB_USER_PARAM_COUNT  8U         /* 8 x float32 per axis, Flash-persisted (CMF5) */
+
 typedef enum {
     AXIS_CALIBRATE_ADC = 0U,
     AXIS_READY         = 1U,
@@ -103,7 +106,8 @@ typedef enum {
     FAULT_OVERSPEED   = 11U,
     FAULT_SMO_LOCK    = 12U,
     FAULT_OVERPOWER   = 13U,
-    FAULT_FLUX_LOCK   = 14U
+    FAULT_FLUX_LOCK   = 14U,
+    FAULT_FB_LOCK     = 15U
 } axis_fault_t;
 
 typedef enum {
@@ -177,6 +181,9 @@ typedef struct {
     float    flux_handoff_rpm;  /* Flux observer I/f -> closed-loop handoff speed [RPM] */
     float    flux_pll_bw_hz;    /* Flux observer angle-tracking PLL bandwidth [Hz] */
     float    flux_gain_slow;    /* Low-duty adaptive gain floor [0.05..1.0] */
+
+    /* Phase 6: Generic persistent parameters for user-registered feedback sources */
+    float    fb_param[FOC_FB_USER_PARAM_COUNT];
 } foc_config_t;
 
 /* 256-bin Bidirectional ILC Anti-Cogging Table & Calibration State */

@@ -5,6 +5,7 @@
 
 #include "bsp_board.h"
 #include "foc_axis.h"
+#include "foc_feedback.h"
 #include "foc_comp.h"
 #include "foc_math.h"
 
@@ -947,7 +948,6 @@ bool foc_motor_id_apply(foc_axis_t *ax, volatile axis_telem_t *t, uint32_t apply
         }
     }
 
-    foc_smo_sync_model(&ax->smo, &ax->cfg);
-    foc_flux_obs_sync_model(&ax->flux_obs, &ax->cfg);
+    foc_fb_sync_all_models(ax->axis_idx, &ax->cfg);
     return true;
 }

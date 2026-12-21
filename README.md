@@ -1,12 +1,12 @@
 # CMFOC_Prog1.0 — CMFOC3 Official Dual-Axis FOC Firmware & Python Studio
 
 [![Official Product Page](https://img.shields.io/badge/Official%20Page-a233a2.github.io%2FCMFOC-38BDF8?style=for-the-badge&logo=githubpages&logoColor=white)](https://a233a2.github.io/CMFOC/)
-[![Release v1.5.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.5.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.5.0)
+[![Release v1.6.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.6.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.6.0)
 
 > **Official Showcase Page:** [**https://a233a2.github.io/CMFOC/**](https://a233a2.github.io/CMFOC/) (Source repo: [`a233a2/CMFOC`](https://github.com/a233a2/CMFOC))  
-> **Latest Release:** `CMFOC_Prog v1.5.0` (Unified Protocol `v1.0`)  
+> **Latest Release:** `CMFOC_Prog v1.6.0` (Unified Protocol `v1.0`)  
 > **Hardware Targets:** `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, live verified) & `CMFOC 3.1` (`GD32F527RMT7`, dual 32-bit hardware ABZ + SPI0 + I2C + CAN)  
-> **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` I2C / `SPI0` 14-bit / `ABZ` 32-bit)** & **Sensorless (`SMO + PLL` / `VESC Ortega Nonlinear Flux Observer + PLL`)** — including simultaneous mixed-mode operation!
+> **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` / `SPI0` / `ABZ`)**, **Sensorless (`SMO + PLL` / `VESC Ortega Nonlinear Flux Observer + PLL`)**, and **User-Registered Custom Algorithms** (HFI, EKF, MRAS, Hall, BiSS-C, etc. via `firmware/user_algos/`) — see [**`README_FEEDBACK_PLUGIN.md`**](README_FEEDBACK_PLUGIN.md)!
 
 ---
 
@@ -20,6 +20,7 @@
     - **Bidirectional Sensorless SMO + Normalized Quadrature PLL** (`foc_smo.c`): exact-exponential current observer (unconditionally stable for any `Rs`/`Ls`), d-axis I/f + virtual damper cage startup, bumpless blend, automatic zero-crossing reversal, and live-verified **`0.0° ~ 3.8°`** electrical tracking error vs physical encoder!
     - **Bidirectional Sensorless Nonlinear Flux Observer (VESC Ortega + PLL)** (`foc_flux_obs.c`, `v1.5.0`): $\lambda^2$-normalized VESC Ortega magnetic flux observer with Bernard-Praly global-convergence clamp, adaptive low-duty gain floor (`gain_slow`), zero-lag instantaneous flux angle extraction, bidirectional 2nd-order angle-tracking PLL, and lower handoff speed!
     - **CMFOC 3.1 Dual 32-bit Hardware ABZ (`TIMER1`/`TIMER4` + Z EXTI)** & **Shared SPI0 14-bit (`MT6701`/`AS5048A`)**.
+    - **Pluggable Custom Feedback Source Registry (`foc_feedback.h` + `firmware/user_algos/`, `v1.6.0`)**: O(1) ISR-dispatch plugin API (`foc_fb_ops_t`) allowing users & AI agents to register custom sensorless estimators (HFI with `vd_inj`/`vq_inj`, EKF, MRAS, ESO, Active Flux) or custom physical sensors (Hall, BiSS-C, Tamagawa) without editing core FOC/CLI/Flash code, complete with `FBSOURCES`/`FBPARAM` CLI, 8× float32 Bank 1 `CMF5` persistence, shadow-encoder ground-truth error, and Studio auto-discovery!
   - **5 Control Modes per axis**: `OPEN`, `TORQUE`, `SPEED`, `POS` (cascaded PD), `MIT` impedance.
   - **Phase 3 Advanced Compensation & Diagnostics**:
     - 256-bin Bidirectional ILC **Anti-Cogging** (`-45% ~ -55%` low-speed ripple reduction) persisted in Bank 1 Page 1 (`0x08201000`).
@@ -89,6 +90,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\package_flasher.ps1 
 
 ## Documentation
 
+- **Custom Feedback Source Plugin Guide (AI Agent & Algorithm Developer README)**: [`README_FEEDBACK_PLUGIN.md`](README_FEEDBACK_PLUGIN.md)
 - **User & Quick-Start Manual (中文官方手册)**: [`docs/USER_MANUAL_v1.0.md`](docs/USER_MANUAL_v1.0.md)
 - **UART 1.5 Mbps Protocol Specification**: [`docs/PROTOCOL_UART_v1.0.md`](docs/PROTOCOL_UART_v1.0.md)
 - **CAN 2.0 Unified Protocol Specification**: [`docs/PROTOCOL_CAN_v1.0.md`](docs/PROTOCOL_CAN_v1.0.md)

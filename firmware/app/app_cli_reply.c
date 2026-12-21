@@ -12,8 +12,7 @@
 #include "cmfoc_version.h"
 #include "enc_as5600.h"
 #include "flash_store.h"
-#include "foc_flux_obs.h"
-#include "foc_smo.h"
+#include "foc_feedback.h"
 #include "proto_can.h"
 #include "sensor_iface.h"
 
@@ -125,16 +124,13 @@ void app_cli_reply_status(void)
             (unsigned long)a.max_cycles,
             (unsigned long)g_board.vbus_min_mv[i], (unsigned long)g_board.vbus_max_mv[i],
             (unsigned long)g_board.trip_bus_mv[i]);
-        if ((stype == (uint8_t)SENSOR_SENSORLESS_SMO) && (pos > 0) && ((size_t)pos < sizeof(buf) - 48U)) {
-            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
-                " smo(st=%s,emf=%ldmV,err=%ldmrad)",
-                foc_smo_stage_name(a.smo_stage), (long)a.smo_emf_mv, (long)a.smo_err_mrad);
-        } else if ((stype == (uint8_t)SENSOR_SENSORLESS_FLUX) && (pos > 0) && ((size_t)pos < sizeof(buf) - 56U)) {
-            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
-                " flux(st=%s,lam=%ld.%02ldmWb,err=%ldmrad)",
-                foc_flux_obs_stage_name(a.smo_stage),
-                (long)(a.flux_lam_uwb / 1000), (long)labs((long)((a.flux_lam_uwb % 1000) / 10)),
-                (long)a.smo_err_mrad);
+        const foc_fb_ops_t *fb = foc_fb_get(stype);
+        if ((fb != NULL) && (fb->format_status != NULL) && (pos > 0) && ((size_t)pos < sizeof(buf) - 16U)) {
+            const int added = fb->format_status((uint8_t)i, &a, buf + pos, sizeof(buf) - (size_t)pos - 3U);
+            if (added > 0) {
+                pos += ((size_t)added < (sizeof(buf) - (size_t)pos - 3U))
+                       ? added : (int)(sizeof(buf) - (size_t)pos - 4U);
+            }
         }
         if ((pos > 0) && ((size_t)pos < sizeof(buf) - 3U)) {
             buf[pos++] = '\r';
@@ -149,14 +145,14 @@ void app_cli_reply_params(unsigned i)
 {
     const foc_config_t  *c = &g_drv[i].foc.cfg;
     const foc_command_t *m = &g_drv[i].foc.cmd;
-    char buf[512];
-    (void)snprintf(buf, sizeof(buf),
+    char buf[640];
+    int pos = snprintf(buf, sizeof(buf),
         "PARAMS M%u mode=%s sensor=%s pp=%u rs=%.3f ls_mh=%.3f flux_mwb=%.3f "
         "curmode=%s curbw=%.1f curkp=%.4f curki=%.1f spdkp=%.5f spdki=%.4f "
         "poskp=%.2f poskd=%.4f posmax=%.1f accel=%.0f pllbw=%.1f lpf=%.1f lag=%.0f "
         "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f maxrpm=%u ff=%u openvq=%.2f openrpm=%.1f "
         "smo_g=%.1f smo_i=%.2f smo_rpm=%.0f smo_pll=%.0f "
-        "flux_g=%.2f flux_i=%.2f flux_rpm=%.0f flux_pll=%.0f flux_slow=%.2f abz_cpr=%lu\r\n",
+        "flux_g=%.2f flux_i=%.2f flux_rpm=%.0f flux_pll=%.0f flux_slow=%.2f abz_cpr=%lu",
         i + 1U, foc_mode_name((uint32_t)m->mode), sensor_type_name(c->sensor_type),
         (unsigned)c->pole_pairs, (double)c->rs_ohm, (double)(c->ls_h * 1000.0f),
         (double)(c->flux_wb * 1000.0f),
@@ -173,6 +169,19 @@ void app_cli_reply_params(unsigned i)
         (double)c->flux_gain, (double)c->flux_i_start_a,
         (double)c->flux_handoff_rpm, (double)c->flux_pll_bw_hz, (double)c->flux_gain_slow,
         (unsigned long)c->abz_cpr);
+    if ((c->sensor_type >= (uint8_t)SENSOR_USER_BASE) && (pos > 0) && ((size_t)pos < sizeof(buf) - 96U)) {
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+            " fbp=%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,%.4g,%.4g",
+            (double)c->fb_param[0], (double)c->fb_param[1],
+            (double)c->fb_param[2], (double)c->fb_param[3],
+            (double)c->fb_param[4], (double)c->fb_param[5],
+            (double)c->fb_param[6], (double)c->fb_param[7]);
+    }
+    if ((pos > 0) && ((size_t)pos < sizeof(buf) - 3U)) {
+        buf[pos++] = '\r';
+        buf[pos++] = '\n';
+        buf[pos]   = '\0';
+    }
     (void)bsp_uart_puts(buf);
 }
 
@@ -241,15 +250,88 @@ void app_cli_reply_encdiag(void)
     }
 }
 
+void app_cli_reply_fbsources(void)
+{
+    char line[256];
+    uint8_t count = 0U;
+    for (uint8_t id = 0U; id < FOC_FB_MAX_SOURCES; ++id) {
+        const foc_fb_ops_t *fb = foc_fb_get(id);
+        if (fb == NULL) { continue; }
+        ++count;
+        const bool hw_ok = (fb->is_hw_supported == NULL) ? true : fb->is_hw_supported();
+        int pos = snprintf(line, sizeof(line),
+            "FBSOURCE id=%u name=%s kind=%s cap=0x%02lX hw_ok=%u",
+            (unsigned)id, fb->name,
+            (fb->kind == FOC_FB_KIND_SENSORLESS) ? "SENSORLESS" : "ENC",
+            (unsigned long)fb->caps, hw_ok ? 1U : 0U);
+        bool has_alias = false;
+        for (unsigned a = 0U; a < 3U; ++a) {
+            if ((fb->aliases[a] != NULL) && (fb->aliases[a][0] != '\0')) {
+                pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
+                    "%s%s", has_alias ? "," : " aliases=", fb->aliases[a]);
+                has_alias = true;
+            }
+        }
+        bool has_param = false;
+        for (unsigned k = 0U; k < FOC_FB_USER_PARAM_COUNT; ++k) {
+            if ((fb->param_names[k] != NULL) && (fb->param_names[k][0] != '\0') &&
+                ((size_t)pos < sizeof(line) - 24U)) {
+                pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
+                    "%s%s", has_param ? "," : " params=", fb->param_names[k]);
+                has_param = true;
+            }
+        }
+        if ((pos > 0) && ((size_t)pos < sizeof(line) - 3U)) {
+            line[pos++] = '\r';
+            line[pos++] = '\n';
+            line[pos]   = '\0';
+        }
+        (void)bsp_uart_puts(line);
+    }
+    (void)snprintf(line, sizeof(line), "OK FBSOURCES count=%u m1=%s m2=%s\r\n",
+                   (unsigned)count,
+                   sensor_type_name(g_drv[0].foc.cfg.sensor_type),
+                   sensor_type_name(g_drv[1].foc.cfg.sensor_type));
+    (void)bsp_uart_puts(line);
+}
+
+void app_cli_reply_fbparams(unsigned i)
+{
+    const foc_config_t *c  = &g_drv[i].foc.cfg;
+    const foc_fb_ops_t *fb = foc_fb_get(c->sensor_type);
+    char line[320];
+    int pos = snprintf(line, sizeof(line), "FBPARAM M%u id=%u sensor=%s",
+                       i + 1U, (unsigned)c->sensor_type, sensor_type_name(c->sensor_type));
+    for (unsigned k = 0U; k < FOC_FB_USER_PARAM_COUNT; ++k) {
+        const char *pname = ((fb != NULL) && (fb->param_names[k] != NULL) && (fb->param_names[k][0] != '\0'))
+                            ? fb->param_names[k] : NULL;
+        if ((size_t)pos >= sizeof(line) - 32U) { break; }
+        if (pname != NULL) {
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
+                            " %u:%s=%.4g", k, pname, (double)c->fb_param[k]);
+        } else {
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
+                            " p%u=%.4g", k, (double)c->fb_param[k]);
+        }
+    }
+    if ((pos > 0) && ((size_t)pos < sizeof(line) - 3U)) {
+        line[pos++] = '\r';
+        line[pos++] = '\n';
+        line[pos]   = '\0';
+    }
+    (void)bsp_uart_puts(line);
+}
+
 void app_cli_reply_help(void)
 {
     (void)bsp_uart_puts(
         "CMFOC_Prog1.0 Commands (v1.0, 1500000 baud):\r\n"
-        "  PING | VERSION | BOARD | STATUS | PARAMS [m] | COMP [m] | ENCDIAG | HELP\r\n"
+        "  PING | VERSION | BOARD | STATUS | PARAMS [m] | COMP [m] | ENCDIAG | FBSOURCES | HELP\r\n"
         "  TELEM <OFF|BIN|CSV> [hz] | KEEP [ms|OFF]\r\n"
         "  MODE <m> <OFF|OPEN|TORQUE|SPEED|POS|MIT> | START <m> | STOP [m] | CLEAR [m] | ZERO [m]\r\n"
         "  OPEN <m> <vq_V> <rpm> [vd_V] | IQ <m> <A> | RPM <m> <rpm> | POS <m> <deg> | MIT <m> <p> <v> <kp> <kd> <t>\r\n"
-        "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <AS5600|SPI|ABZ|SENSORLESS|FLUX>\r\n"
+        "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <NAME|ALIAS|ID> | SENSOR LIST\r\n"
+        "  FBPARAM <m> <SHOW|RESET|SET v0..v7|<idx|name> <val>>\r\n"
         "  SMO <m> <gain_V> <i_start_A> <handoff_rpm> [pll_hz] | FLUX <m> <gain> <i_start_A> <handoff_rpm> [pll_hz] [gain_slow] | ABZ <m> <cpr>\r\n"
         "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
         "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm] | MAXRPM <m> <0|rpm> | HPMODE [0|1] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"

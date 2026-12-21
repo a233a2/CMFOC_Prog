@@ -14,6 +14,7 @@
 #include "bsp_pwm_adc.h"
 #include "bsp_uart.h"
 #include "flash_store.h"
+#include "foc_feedback.h"
 #include "foc_flux_obs.h"
 #include "foc_smo.h"
 #include "proto_can.h"
@@ -219,10 +220,145 @@ static void sync_sensorless_models(uint32_t mask)
 {
     for (unsigned i = 0U; i < 2U; ++i) {
         if (mask & (1U << i)) {
-            foc_smo_sync_model(&g_drv[i].foc.smo, &g_drv[i].foc.cfg);
-            foc_flux_obs_sync_model(&g_drv[i].foc.flux_obs, &g_drv[i].foc.cfg);
+            foc_fb_sync_all_models((uint8_t)i, &g_drv[i].foc.cfg);
         }
     }
+}
+
+static int resolve_fb_param_index(uint8_t stype, const char *tok)
+{
+    if ((tok == NULL) || (tok[0] == '\0')) { return -1; }
+    if ((tok[0] >= '0') && (tok[0] <= '9')) {
+        char *ep = NULL;
+        const unsigned long idx = strtoul(tok, &ep, 10);
+        if ((ep != NULL) && (*ep == '\0') && (idx < FOC_FB_USER_PARAM_COUNT)) {
+            return (int)idx;
+        }
+    }
+    const foc_fb_ops_t *fb = foc_fb_get(stype);
+    if (fb != NULL) {
+        for (unsigned k = 0U; k < FOC_FB_USER_PARAM_COUNT; ++k) {
+            if ((fb->param_names[k] != NULL) && (strcmp(fb->param_names[k], tok) == 0)) {
+                return (int)k;
+            }
+        }
+    }
+    return -1;
+}
+
+static void handle_fbparam_cli(const char *arg)
+{
+    char reply[192];
+    const char *p = app_cli_skip_ws(arg);
+    if (*p == '\0') {
+        app_cli_reply_fbparams(0U);
+        app_cli_reply_fbparams(1U);
+        return;
+    }
+    const uint32_t mask = app_cli_parse_axis_mask(&p);
+    p = app_cli_skip_ws(p);
+    if (mask == 0U) {
+        (void)bsp_uart_puts("ERR FBPARAM <1|2|ALL> <SHOW|RESET|SET v0..v7|<idx|name> <val>>\r\n");
+        return;
+    }
+    if ((*p == '\0') || (strcmp(p, "SHOW") == 0)) {
+        if (mask & 1U) { app_cli_reply_fbparams(0U); }
+        if (mask & 2U) { app_cli_reply_fbparams(1U); }
+        return;
+    }
+    if (app_any_bridge_active()) {
+        (void)bsp_uart_puts("ERR STOP_FIRST\r\n");
+        return;
+    }
+    if (strcmp(p, "RESET") == 0) {
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                foc_fb_apply_default_params(g_drv[i].foc.cfg.sensor_type, g_drv[i].foc.cfg.fb_param);
+            }
+        }
+        __enable_irq();
+        sync_sensorless_models(mask);
+        (void)snprintf(reply, sizeof(reply), "OK FBPARAM RESET mask=%lu\r\n", (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+        return;
+    }
+    if (strncmp(p, "SET ", 4U) == 0) {
+        const char *q = app_cli_skip_ws(p + 4);
+        float vals[FOC_FB_USER_PARAM_COUNT];
+        unsigned cnt = 0U;
+        while ((*q != '\0') && (cnt < FOC_FB_USER_PARAM_COUNT)) {
+            char *ep = NULL;
+            const float v = strtof(q, &ep);
+            if ((ep == NULL) || (ep == q)) { break; }
+            vals[cnt++] = v;
+            q = app_cli_skip_ws(ep);
+        }
+        if (cnt == 0U) {
+            (void)bsp_uart_puts("ERR FBPARAM <m> SET <v0> [v1..v7]\r\n");
+            return;
+        }
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (!(mask & (1U << i))) { continue; }
+            float trial[FOC_FB_USER_PARAM_COUNT];
+            memcpy(trial, g_drv[i].foc.cfg.fb_param, sizeof(trial));
+            for (unsigned k = 0U; k < cnt; ++k) { trial[k] = vals[k]; }
+            if (!foc_fb_validate_params(g_drv[i].foc.cfg.sensor_type, trial)) {
+                (void)snprintf(reply, sizeof(reply), "ERR FBPARAM M%u OUT_OF_RANGE\r\n", i + 1U);
+                (void)bsp_uart_puts(reply);
+                return;
+            }
+            __disable_irq();
+            memcpy(g_drv[i].foc.cfg.fb_param, trial, sizeof(trial));
+            __enable_irq();
+        }
+        sync_sensorless_models(mask);
+        (void)snprintf(reply, sizeof(reply), "OK FBPARAM SET count=%u mask=%lu\r\n", cnt, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+        return;
+    }
+
+    /* Single parameter: FBPARAM <m> <idx|name> <value> */
+    char key[24];
+    unsigned klen = 0U;
+    while ((*p != '\0') && (*p != ' ') && (*p != '\t') && (klen < sizeof(key) - 1U)) {
+        key[klen++] = *p++;
+    }
+    key[klen] = '\0';
+    p = app_cli_skip_ws(p);
+    if ((klen == 0U) || (*p == '\0')) {
+        (void)bsp_uart_puts("ERR FBPARAM <1|2|ALL> <idx|name> <val>\r\n");
+        return;
+    }
+    char *ep = NULL;
+    const float val = strtof(p, &ep);
+    if ((ep == NULL) || (ep == p)) {
+        (void)bsp_uart_puts("ERR FBPARAM INVALID_FLOAT\r\n");
+        return;
+    }
+    for (unsigned i = 0U; i < 2U; ++i) {
+        if (!(mask & (1U << i))) { continue; }
+        const int idx = resolve_fb_param_index(g_drv[i].foc.cfg.sensor_type, key);
+        if (idx < 0) {
+            (void)snprintf(reply, sizeof(reply), "ERR FBPARAM M%u UNKNOWN_KEY=%s\r\n", i + 1U, key);
+            (void)bsp_uart_puts(reply);
+            return;
+        }
+        float trial[FOC_FB_USER_PARAM_COUNT];
+        memcpy(trial, g_drv[i].foc.cfg.fb_param, sizeof(trial));
+        trial[idx] = val;
+        if (!foc_fb_validate_params(g_drv[i].foc.cfg.sensor_type, trial)) {
+            (void)snprintf(reply, sizeof(reply), "ERR FBPARAM M%u OUT_OF_RANGE key=%s\r\n", i + 1U, key);
+            (void)bsp_uart_puts(reply);
+            return;
+        }
+        __disable_irq();
+        memcpy(g_drv[i].foc.cfg.fb_param, trial, sizeof(trial));
+        __enable_irq();
+    }
+    sync_sensorless_models(mask);
+    (void)snprintf(reply, sizeof(reply), "OK FBPARAM %s=%.4g mask=%lu\r\n", key, (double)val, (unsigned long)mask);
+    (void)bsp_uart_puts(reply);
 }
 
 bool app_cli_cfg_try_handle(const char *s)
@@ -262,39 +398,52 @@ bool app_cli_cfg_try_handle(const char *s)
         return true;
     }
 
+    if (strcmp(s, "FBSOURCES") == 0) {
+        app_cli_reply_fbsources();
+        return true;
+    }
+
+    if ((strcmp(s, "FBPARAM") == 0) || (strncmp(s, "FBPARAM ", 8U) == 0)) {
+        handle_fbparam_cli((s[7] == '\0') ? "" : (s + 8));
+        return true;
+    }
+
     if (strncmp(s, "SENSOR ", 7U) == 0) {
+        const char *p = app_cli_skip_ws(s + 7);
+        if (strcmp(p, "LIST") == 0) {
+            app_cli_reply_fbsources();
+            return true;
+        }
         if (app_any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return true; }
-        const char *p = s + 7;
         const uint32_t mask = app_cli_parse_axis_mask(&p);
         p = app_cli_skip_ws(p);
-        if (mask == 0U) { (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <AS5600|SPI|ABZ|SENSORLESS|FLUX>\r\n"); return true; }
+        if (mask == 0U) { (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <NAME|ALIAS|ID> (or SENSOR LIST)\r\n"); return true; }
         uint8_t ntype = 0xFFU;
-        if      (strcmp(p, "AS5600") == 0)     { ntype = (uint8_t)SENSOR_AS5600_I2C; }
-        else if (strcmp(p, "SPI") == 0)        { ntype = (uint8_t)SENSOR_SPI_MAG; }
-        else if (strcmp(p, "ABZ") == 0)        { ntype = (uint8_t)SENSOR_ABZ_ENC; }
-        else if ((strcmp(p, "SENSORLESS") == 0) || (strcmp(p, "SMO") == 0)) {
-            ntype = (uint8_t)SENSOR_SENSORLESS_SMO;
-        } else if ((strcmp(p, "FLUX") == 0) || (strcmp(p, "NFO") == 0) || (strcmp(p, "ORTEGA") == 0)) {
-            ntype = (uint8_t)SENSOR_SENSORLESS_FLUX;
-        } else {
-            (void)bsp_uart_puts("ERR SENSOR <1|2|ALL> <AS5600|SPI|ABZ|SENSORLESS|FLUX>\r\n");
+        const foc_fb_ops_t *fb = foc_fb_find_by_name(p, &ntype);
+        if (fb == NULL) {
+            (void)snprintf(reply, sizeof(reply), "ERR SENSOR UNKNOWN=%s (run FBSOURCES)\r\n", p);
+            (void)bsp_uart_puts(reply);
             return true;
         }
         if (!sensor_type_supported_now(ntype)) {
-            (void)snprintf(reply, sizeof(reply), "ERR SENSOR_%s_NEEDS_CMFOC31\r\n", p);
+            (void)snprintf(reply, sizeof(reply), "ERR SENSOR_%s_NOT_SUPPORTED_ON_HW\r\n", fb->name);
             (void)bsp_uart_puts(reply);
             return true;
         }
         __disable_irq();
         for (unsigned i = 0U; i < 2U; ++i) {
             if (mask & (1U << i)) {
+                const uint8_t prev = g_drv[i].foc.cfg.sensor_type;
                 g_drv[i].foc.cfg.sensor_type = ntype;
+                if ((ntype >= (uint8_t)SENSOR_USER_BASE) && (prev != ntype)) {
+                    foc_fb_apply_default_params(ntype, g_drv[i].foc.cfg.fb_param);
+                }
             }
         }
         __enable_irq();
         sync_sensorless_models(mask);
-        (void)snprintf(reply, sizeof(reply), "OK SENSOR=%s mask=%lu\r\n",
-                       sensor_type_name(ntype), (unsigned long)mask);
+        (void)snprintf(reply, sizeof(reply), "OK SENSOR=%s id=%u mask=%lu\r\n",
+                       sensor_type_name(ntype), (unsigned)ntype, (unsigned long)mask);
         (void)bsp_uart_puts(reply);
         return true;
     }

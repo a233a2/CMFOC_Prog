@@ -14,6 +14,7 @@
 #include "cmfoc_version.h"
 #include "enc_as5600.h"
 #include "flash_store.h"
+#include "foc_feedback.h"
 #include "proto_can.h"
 
 /* ==========================================================================
@@ -24,6 +25,7 @@ int main(void)
 {
     bsp_board_early_init();
     app_runtime_init();
+    foc_fb_registry_init();
 
     can_proto_cfg_t can_cfg;
     proto_can_set_defaults(&can_cfg);
@@ -43,6 +45,9 @@ int main(void)
     bsp_pwm_adc_init(app_drive_on_adc_20k, board_cfg.pwm_hz, board_cfg.deadtime_ns);
     bsp_uart_init(BSP_UART_DEFAULT_BAUD);
     enc_as5600_init();
+    foc_fb_init_hardware_all();
+    foc_fb_sync_all_models(0U, &g_drv[0].foc.cfg);
+    foc_fb_sync_all_models(1U, &g_drv[1].foc.cfg);
     app_can_bridge_init(&can_cfg);
 
     if ((reset_flags & RCU_RSTSCK_FWDGTRSTF) != 0U) {

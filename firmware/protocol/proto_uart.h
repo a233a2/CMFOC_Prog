@@ -44,7 +44,8 @@ typedef struct __attribute__((packed)) {
     int16_t            t1_c10;
     int16_t            t2_c10;
     uint16_t           board_flags; /* bit0=flt_ok, bit1=flash_ok, bit2=can_rdy, bit3=can_auth, bit4=can_bo,
-                                     * bit5=hp_mode, bit6=thermal_derate, bit8=m1_flux_obs, bit9=m2_flux_obs */
+                                     * bit5=hp_mode, bit6=thermal_derate, bit8=m1_flux_obs, bit9=m2_flux_obs,
+                                     * bit10=m1_user_fb, bit11=m2_user_fb */
     proto_axis_telem_t ax[2];
 } proto_telem_payload_t;
 

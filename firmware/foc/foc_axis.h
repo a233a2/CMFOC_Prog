@@ -49,6 +49,7 @@ typedef struct foc_axis_s {
     /* Phase 4/5 per-axis Sensorless Observers (SMO & VESC Nonlinear Flux) */
     foc_smo_t       smo;
     foc_flux_obs_t  flux_obs;
+    uint8_t         fb_blend_seeded;
 
     /* Phase 5 automated motor parameter identification state */
     foc_motor_id_t  motor_id;
