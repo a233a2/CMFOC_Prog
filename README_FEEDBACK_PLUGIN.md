@@ -76,7 +76,8 @@ When asked to register a new algorithm (e.g., **HFI**, **EKF**, **Active Flux**,
 | `2` | `SENSOR_ABZ_ENC` | `ABZ` | — | `FOC_FB_KIND_ENCODER` (CMFOC 3.1 only) |
 | `3` | `SENSOR_SENSORLESS_SMO` | `SENSORLESS` | `SMO` | `FOC_FB_KIND_SENSORLESS` |
 | `4` | `SENSOR_SENSORLESS_FLUX` | `FLUX` | `NFO`, `ORTEGA` | `FOC_FB_KIND_SENSORLESS` |
-| `5..15` | `SENSOR_USER_BASE` .. `15` | User-defined (`FOC_FB_ID_AUTO` recommended) | Up to 3 | `ENCODER` or `SENSORLESS` |
+| `5` | `g_fb_sixstep_ops` (bundled) | `SIXSTEP` | `BLDC6`, `HS6` | `FOC_FB_KIND_SENSORLESS` (high-speed 6-step hex + auto-timing) |
+| `6..15` | `SENSOR_USER_BASE+1` .. `15` | User-defined (`FOC_FB_ID_AUTO` recommended) | Up to 3 | `ENCODER` or `SENSORLESS` |
 
 > **Tip:** Set `.id = FOC_FB_ID_AUTO` (`0xFFU`) unless your external tooling requires a pinned numeric ID in `5..15`. Names and aliases MUST be **UPPERCASE ASCII** (no spaces), because the UART CLI uppercases incoming commands before lookup.
 
@@ -136,7 +137,11 @@ Match CMFOC's exact conventions so your observer aligns with physical encoders a
 2. **Zero-Speed Sensorless `POS` & `MIT` Mode:**
    - Set `caps |= FOC_FB_CAP_POS_MIT | FOC_FB_CAP_REGEN_BRAKE`, start directly in `stage = FOC_FB_STAGE_CLOSED`, and set `snap->min_rpm = 0.0f`.
    - `foc_axis.c` automatically disables the minimum-RPM floor and forced reversal, and enables full 4-quadrant `SPEED`, `POS`, and `MIT` modes!
-3. **Automatic Ground-Truth Shadow Error vs Physical Encoder:**
+3. **Direct-Voltage & Hexagonal Six-Step Overmodulation (`out->flags`):**
+   - Set `out->flags = FOC_FB_OUT_DIRECT_DQ_VOLT` to bypass the dq current PI and apply `(out->vd_inj, out->vq_inj)` directly at `out->theta_e` (without the automatic `+0.5*Ts` lead shift).
+   - Combine with `FOC_FB_OUT_HEX_OVERMOD` to unlock hexagonal 6-step vertex modulation up to $\frac{2}{3} D_{\max} V_{\text{bus}}$ (+10.3% fundamental vs linear SVPWM while strictly preserving the low-side ADC quiet window). `foc_axis.c` clamps `(va, vb)` to the hexagon boundary before calling `record_voltage_20k()`.
+   - See `firmware/user_algos/fb_sixstep.c` (`SIXSTEP` / `BLDC6` / `HS6`) for a complete production example.
+4. **Automatic Ground-Truth Shadow Error vs Physical Encoder:**
    - If a physical encoder (e.g., AS5600) is connected and calibrated on the bench while running your sensorless algorithm, `foc_axis.c` **automatically** computes `t->smo_err_mrad = (int32_t)(1000.0f * foc_wrap_pi(out.theta_est - th_enc))` at 20 kHz! Print `t->smo_err_mrad` in `format_status()` to measure exact electrical angle accuracy in real time.
 
 ---

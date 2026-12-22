@@ -524,6 +524,7 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     float   vd_inj       = 0.0f;
     float   vq_inj       = 0.0f;
     uint8_t sl_stage     = (uint8_t)FOC_FB_STAGE_IDLE;
+    uint8_t sl_out_flags = 0U;
     bool    voltage_open = false;
 
     if (t->state == AXIS_MOTOR_ID) {
@@ -690,9 +691,10 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
             omega_e  = fb_out.omega_e;
             id_ref   = fb_out.id_ref;
             iq_ref   = fb_out.iq_ref;
-            vd_inj   = fb_out.vd_inj;
-            vq_inj   = fb_out.vq_inj;
-            sl_stage = fb_out.stage;
+            vd_inj       = fb_out.vd_inj;
+            vq_inj       = fb_out.vq_inj;
+            sl_stage     = fb_out.stage;
+            sl_out_flags = fb_out.flags;
 
             /* Optional shadow ground-truth angle diff vs physical encoder (diagnostics only!) */
             const foc_fast_link_t *fl = &ax->fast;
@@ -759,13 +761,26 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     const float id = ia * c + ib * s;
     const float iq = ib * c - ia * s;
 
-    const float v_bus_max = BSP_MAX_DUTY_SPREAD * vbus * FOC_INV_SQRT3;
-    const float v_max     = fminf(foc_clipf(cfg->vlim_v, 1.0f, BSP_HARD_VLIM_V), v_bus_max);
+    const bool  direct_volt = ((sl_out_flags & FOC_FB_OUT_DIRECT_DQ_VOLT) != 0U);
+    const bool  hex_overmod = ((sl_out_flags & FOC_FB_OUT_HEX_OVERMOD) != 0U);
+    const float v_bus_max   = BSP_MAX_DUTY_SPREAD * vbus * (hex_overmod ? (2.0f / 3.0f) : FOC_INV_SQRT3);
+    const float v_max       = fminf(foc_clipf(cfg->vlim_v, 1.0f, BSP_HARD_VLIM_V), v_bus_max);
 
     float vd, vq;
     if (voltage_open) {
         vd = foc_clipf(cmd->open_vd_v, -v_max, v_max);
         vq = foc_clipf(cmd->open_vq_v, -v_max, v_max);
+    } else if (direct_volt) {
+        vd = vd_inj;
+        vq = vq_inj;
+        const float v_norm = sqrtf(vd * vd + vq * vq);
+        if (v_norm > v_max) {
+            const float k = v_max / v_norm;
+            vd *= k;
+            vq *= k;
+        }
+        ax->id_int = 0.0f;
+        ax->iq_int = 0.0f;
     } else {
         float kp_i, ki_i;
         if (cfg->cur_loop_mode == (uint8_t)CUR_LOOP_EXPLICIT) {
@@ -856,12 +871,26 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
         }
     }
 
-    /* +0.5*Ts PWM update lead compensation + optional deadtime voltage compensation */
-    const float theta_out = foc_wrap_pi(theta_e + (0.5f * BSP_PWM_DT_S) * omega_e);
+    /* +0.5*Ts PWM update lead compensation (bypassed when plugin provides explicit commutation angle) */
+    const float theta_out = direct_volt ? theta_e : foc_wrap_pi(theta_e + (0.5f * BSP_PWM_DT_S) * omega_e);
     const float s_out     = foc_sinf(theta_out);
     const float c_out     = foc_cosf(theta_out);
     float va              = vd * c_out - vq * s_out;
     float vb              = vd * s_out + vq * c_out;
+    if (hex_overmod) {
+        const float inv_vb = 1.0f / fmaxf(vbus, 6.0f);
+        const float pu     = va * inv_vb;
+        const float pv     = (-0.5f * va + FOC_SQRT3_2 * vb) * inv_vb;
+        const float pw     = (-0.5f * va - FOC_SQRT3_2 * vb) * inv_vb;
+        const float hi     = fmaxf(pu, fmaxf(pv, pw));
+        const float lo     = fminf(pu, fminf(pv, pw));
+        const float sp     = hi - lo;
+        if (sp > BSP_MAX_DUTY_SPREAD) {
+            const float sc = BSP_MAX_DUTY_SPREAD / sp;
+            va *= sc;
+            vb *= sc;
+        }
+    }
     /* Record true motor terminal alpha-beta voltage for sensorless observers before deadtime FF */
     if ((t->state == AXIS_RUN) && is_sl && (fb->record_voltage_20k != NULL)) {
         fb->record_voltage_20k(ax->axis_idx, va, vb);

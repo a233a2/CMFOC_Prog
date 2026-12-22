@@ -55,6 +55,10 @@ typedef struct {
     float                iq_lim;        /* Thermal-derated current limit [A] */
 } foc_fb_step_in_t;
 
+/* Optional per-tick output flags in foc_fb_step_out_t.flags */
+#define FOC_FB_OUT_DIRECT_DQ_VOLT (1U << 0) /* Bypass dq current PI; apply (vd_inj, vq_inj) directly at theta_e */
+#define FOC_FB_OUT_HEX_OVERMOD    (1U << 1) /* Allow hexagonal 6-step overmodulation up to BSP_MAX_DUTY_SPREAD */
+
 /* Outputs produced by sensorless step_20k inside the PWM-rate ADC ISR */
 typedef struct {
     float   theta_e;    /* Electrical commutation angle for Park/InvPark [-pi, pi] [rad] */
@@ -62,10 +66,11 @@ typedef struct {
     float   id_ref;     /* d-axis current reference [A] */
     float   iq_ref;     /* q-axis current reference [A] */
     float   theta_est;  /* Pure observer angle estimate [-pi, pi] [rad] (shadow err vs encoder) */
-    float   vd_inj;     /* Optional d-axis carrier voltage injection [V] (e.g. pulsating HFI) */
-    float   vq_inj;     /* Optional q-axis carrier voltage injection [V] */
+    float   vd_inj;     /* Optional d-axis carrier/direct voltage [V] (HFI or FOC_FB_OUT_DIRECT_DQ_VOLT) */
+    float   vq_inj;     /* Optional q-axis carrier/direct voltage [V] (HFI or FOC_FB_OUT_DIRECT_DQ_VOLT) */
     uint8_t stage;      /* foc_fb_stage_t (0..5) */
-    uint8_t reserved[3];
+    uint8_t flags;      /* Optional FOC_FB_OUT_* bitmask (0 = standard dq current PI + SVPWM) */
+    uint8_t reserved[2];
 } foc_fb_step_out_t;
 
 /* Atomic snapshot copied under __disable_irq() at 2 kHz for sensorless outer loop & telemetry */
