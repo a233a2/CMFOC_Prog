@@ -105,8 +105,13 @@ typedef struct {
     void (*sync_model)(uint8_t axis_idx, const foc_config_t *cfg);
     void (*reset)(uint8_t axis_idx, const foc_config_t *cfg, float initial_target_rpm);
 
-    /* Encoder-domain callback (required for user FOC_FB_KIND_ENCODER sources) */
+    /* Encoder-domain callbacks (at least one of read_enc_2k / read_enc_rad_2k required for user encoders):
+     *   - read_enc_2k:     legacy 12-bit [0..4095] mechanical angle at 2 kHz
+     *   - read_enc_rad_2k: optional full-resolution [0, 2*pi) rad + 12-bit telemetry count at 2 kHz
+     *   - read_enc_rad_20k: optional ISR-safe O(1) float32 [0, 2*pi) rad read inside 20 kHz ADC ISR */
     bool (*read_enc_2k)(uint8_t axis_idx, const foc_config_t *cfg, uint16_t *raw_12b_out);
+    bool (*read_enc_rad_2k)(uint8_t axis_idx, const foc_config_t *cfg, float *mech_rad_out, uint16_t *raw_12b_out);
+    bool (*read_enc_rad_20k)(uint8_t axis_idx, const foc_config_t *cfg, float *mech_rad_out);
 
     /* Sensorless-domain callbacks (step_20k & snapshot_2k required for FOC_FB_KIND_SENSORLESS)
      * HARD REAL-TIME INVARIANT: step_20k & record_voltage_20k run inside 20 kHz ADC_IRQn!

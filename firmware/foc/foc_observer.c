@@ -34,12 +34,13 @@ void foc_observer_zero_position(foc_observer_t *obs)
     obs->pos_zero_deg = (double)obs->dir * foc_observer_mech_rad_unwrapped(obs) * (double)FOC_RAD_TO_DEG;
 }
 
-axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
-                                    const foc_config_t *cfg,
-                                    uint16_t raw_12b,
-                                    bool read_ok,
-                                    uint32_t isr_tick,
-                                    bool bridge_active)
+axis_fault_t foc_observer_update_rad_2k(foc_observer_t *obs,
+                                        const foc_config_t *cfg,
+                                        float meas_rad_in,
+                                        uint16_t raw_12b,
+                                        bool read_ok,
+                                        uint32_t isr_tick,
+                                        bool bridge_active)
 {
     if (!read_ok) {
         ++obs->fail_streak;
@@ -55,7 +56,7 @@ axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
     obs->fail_streak = 0U;
     obs->raw         = raw_12b & 0x0FFFU;
     obs->valid       = 1U;
-    const float meas_rad = (float)obs->raw * (FOC_TWO_PI / 4096.0f);
+    const float meas_rad = foc_wrap_2pi(meas_rad_in);
 
     if (!obs->seeded) {
         obs->turns         = 0;
@@ -132,4 +133,15 @@ axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
     obs->omega_filt         += lpf_alpha * (omega_signed - obs->omega_filt);
 
     return FAULT_NONE;
+}
+
+axis_fault_t foc_observer_update_2k(foc_observer_t *obs,
+                                    const foc_config_t *cfg,
+                                    uint16_t raw_12b,
+                                    bool read_ok,
+                                    uint32_t isr_tick,
+                                    bool bridge_active)
+{
+    const float meas_rad = (float)(raw_12b & 0x0FFFU) * (FOC_TWO_PI / 4096.0f);
+    return foc_observer_update_rad_2k(obs, cfg, meas_rad, raw_12b, read_ok, isr_tick, bridge_active);
 }

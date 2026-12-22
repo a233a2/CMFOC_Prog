@@ -3,10 +3,51 @@
 #include <stddef.h>
 
 #include "bsp_board.h"
+#include "foc_math.h"
 
 volatile abz_diag_t g_abz_diag[2] = { { 0 }, { 0 } };
 
 #if defined(CMFOC_HW_REV_31)
+
+typedef struct {
+    uint32_t last_hw;
+    uint32_t last_cpr;
+    int64_t  total_cnt;
+    int32_t  mod_cnt;
+} abz_unwrap_t;
+
+static abz_unwrap_t g_abz_unwrap[2];
+
+static int32_t abz_sample_mod_atomic(unsigned axis_idx, uint32_t cpr)
+{
+    const int32_t icpr = (int32_t)cpr;
+    abz_unwrap_t *u    = &g_abz_unwrap[axis_idx];
+    const uint32_t pm  = __get_PRIMASK();
+    __disable_irq();
+
+    const uint32_t hw    = (axis_idx == 0U) ? TIMER_CNT(TIMER1) : TIMER_CNT(TIMER4);
+    const int32_t  delta = (int32_t)(hw - u->last_hw);
+    u->last_hw    = hw;
+    u->total_cnt += (int64_t)delta;
+
+    int32_t m;
+    if (u->last_cpr != cpr) {
+        m = (int32_t)(u->total_cnt % (int64_t)icpr);
+        if (m < 0) { m += icpr; }
+        u->last_cpr = cpr;
+    } else {
+        m = u->mod_cnt + delta;
+        if ((m >= icpr) || (m < 0)) {
+            m %= icpr;
+            if (m < 0) { m += icpr; }
+        }
+    }
+    u->mod_cnt = m;
+    g_abz_diag[axis_idx].raw_cnt = hw;
+
+    __set_PRIMASK(pm);
+    return m;
+}
 
 static void init_quad_timer(uint32_t timer_periph)
 {
@@ -83,6 +124,10 @@ void enc_abz_ensure_init(unsigned axis_idx)
         NVIC_EnableIRQ(EXTI10_15_IRQn);
     }
 
+    g_abz_unwrap[axis_idx].last_hw   = 0U;
+    g_abz_unwrap[axis_idx].last_cpr  = 0U;
+    g_abz_unwrap[axis_idx].total_cnt = 0;
+    g_abz_unwrap[axis_idx].mod_cnt   = 0;
     g_abz_diag[axis_idx].initialized = 1U;
 }
 
@@ -112,17 +157,39 @@ int32_t enc_abz_read_count(unsigned axis_idx)
     return (int32_t)cnt;
 }
 
+bool enc_abz_read_rad(unsigned axis_idx, uint32_t cpr, float *mech_rad_out, uint16_t *raw_12b_out)
+{
+    if ((axis_idx >= 2U) || (mech_rad_out == NULL) || (cpr < 64U)) { return false; }
+    enc_abz_ensure_init(axis_idx);
+    const int32_t mod = abz_sample_mod_atomic(axis_idx, cpr);
+    float rad = (float)mod * (FOC_TWO_PI / (float)cpr);
+    if (rad >= FOC_TWO_PI) { rad = 0.0f; }
+    *mech_rad_out = rad;
+    if (raw_12b_out != NULL) {
+        const uint32_t scaled = (uint32_t)(((uint64_t)(uint32_t)mod * 4096ULL) / (uint64_t)cpr);
+        *raw_12b_out = (uint16_t)(scaled & 0x0FFFU);
+    }
+    return true;
+}
+
+bool enc_abz_read_rad_isr(unsigned axis_idx, uint32_t cpr, float *mech_rad_out)
+{
+    if ((axis_idx >= 2U) || !g_abz_diag[axis_idx].initialized ||
+        (mech_rad_out == NULL) || (cpr < 64U)) {
+        return false;
+    }
+    const int32_t mod = abz_sample_mod_atomic(axis_idx, cpr);
+    float rad = (float)mod * (FOC_TWO_PI / (float)cpr);
+    if (rad >= FOC_TWO_PI) { rad = 0.0f; }
+    *mech_rad_out = rad;
+    return true;
+}
+
 bool enc_abz_read_12b(unsigned axis_idx, uint32_t cpr, uint16_t *raw_12b_out)
 {
-    if ((axis_idx >= 2U) || (raw_12b_out == NULL) || (cpr < 64U)) { return false; }
-    enc_abz_ensure_init(axis_idx);
-    const int32_t cnt = enc_abz_read_count(axis_idx);
-    const int32_t icpr = (int32_t)cpr;
-    int32_t mod = cnt % icpr;
-    if (mod < 0) { mod += icpr; }
-    const uint32_t scaled = (uint32_t)(((uint64_t)(uint32_t)mod * 4096ULL) / (uint64_t)cpr);
-    *raw_12b_out = (uint16_t)(scaled & 0x0FFFU);
-    return true;
+    float mech_rad = 0.0f;
+    if (raw_12b_out == NULL) { return false; }
+    return enc_abz_read_rad(axis_idx, cpr, &mech_rad, raw_12b_out);
 }
 
 #else /* CMFOC_HW_REV_30: no hardware ABZ pins */
@@ -136,6 +203,23 @@ int32_t enc_abz_read_count(unsigned axis_idx)
 {
     (void)axis_idx;
     return 0;
+}
+
+bool enc_abz_read_rad(unsigned axis_idx, uint32_t cpr, float *mech_rad_out, uint16_t *raw_12b_out)
+{
+    (void)axis_idx;
+    (void)cpr;
+    if (mech_rad_out != NULL) { *mech_rad_out = 0.0f; }
+    if (raw_12b_out != NULL)  { *raw_12b_out  = 0U; }
+    return false;
+}
+
+bool enc_abz_read_rad_isr(unsigned axis_idx, uint32_t cpr, float *mech_rad_out)
+{
+    (void)axis_idx;
+    (void)cpr;
+    if (mech_rad_out != NULL) { *mech_rad_out = 0.0f; }
+    return false;
 }
 
 bool enc_abz_read_12b(unsigned axis_idx, uint32_t cpr, uint16_t *raw_12b_out)

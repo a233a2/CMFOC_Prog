@@ -43,6 +43,17 @@ static bool fb_abz_read_2k(uint8_t axis_idx, const foc_config_t *cfg, uint16_t *
     return enc_abz_read_12b(axis_idx, cfg->abz_cpr, raw_12b_out);
 }
 
+static bool fb_abz_read_rad_2k(uint8_t axis_idx, const foc_config_t *cfg,
+                               float *mech_rad_out, uint16_t *raw_12b_out)
+{
+    return enc_abz_read_rad(axis_idx, cfg->abz_cpr, mech_rad_out, raw_12b_out);
+}
+
+static bool fb_abz_read_rad_20k(uint8_t axis_idx, const foc_config_t *cfg, float *mech_rad_out)
+{
+    return enc_abz_read_rad_isr(axis_idx, cfg->abz_cpr, mech_rad_out);
+}
+
 /* ---- Built-in SMO Adapter (ID = 3) -------------------------------------- */
 static void fb_smo_sync(uint8_t axis_idx, const foc_config_t *cfg)
 {
@@ -194,14 +205,16 @@ static const foc_fb_ops_t g_builtin_spi = {
 };
 
 static const foc_fb_ops_t g_builtin_abz = {
-    .id              = (uint8_t)SENSOR_ABZ_ENC,
-    .name            = "ABZ",
-    .aliases         = { NULL, NULL, NULL },
-    .kind            = FOC_FB_KIND_ENCODER,
-    .caps            = FOC_FB_CAP_POS_MIT | FOC_FB_CAP_INCREMENTAL | FOC_FB_CAP_CLOSED_FF,
-    .param_names     = { NULL },
-    .is_hw_supported = fb_hw_cmfoc31_only,
-    .read_enc_2k     = fb_abz_read_2k
+    .id               = (uint8_t)SENSOR_ABZ_ENC,
+    .name             = "ABZ",
+    .aliases          = { NULL, NULL, NULL },
+    .kind             = FOC_FB_KIND_ENCODER,
+    .caps             = FOC_FB_CAP_POS_MIT | FOC_FB_CAP_INCREMENTAL | FOC_FB_CAP_CLOSED_FF,
+    .param_names      = { NULL },
+    .is_hw_supported  = fb_hw_cmfoc31_only,
+    .read_enc_2k      = fb_abz_read_2k,
+    .read_enc_rad_2k  = fb_abz_read_rad_2k,
+    .read_enc_rad_20k = fb_abz_read_rad_20k
 };
 
 static const foc_fb_ops_t g_builtin_smo = {
@@ -301,7 +314,7 @@ int foc_fb_register(const foc_fb_ops_t *ops)
             return -2;
         }
     } else if (ops->kind == FOC_FB_KIND_ENCODER) {
-        if (ops->read_enc_2k == NULL) {
+        if ((ops->read_enc_2k == NULL) && (ops->read_enc_rad_2k == NULL)) {
             return -3;
         }
     } else {

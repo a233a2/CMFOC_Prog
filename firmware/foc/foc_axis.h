@@ -91,6 +91,7 @@ void         foc_axis_publish_fast_link(foc_axis_t *ax);
 /* 2 kHz outer loop: observer + speed/pos/torque/MIT/COG_CAL/FRIC_CAL/STEP_CAP */
 axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
                               volatile axis_telem_t *t,
+                              float meas_rad,
                               uint16_t raw_12b,
                               bool read_ok,
                               uint32_t isr_tick,

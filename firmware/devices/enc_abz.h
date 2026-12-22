@@ -26,7 +26,15 @@ void enc_abz_ensure_init(unsigned axis_idx);
 /* Read 32-bit signed quadrature counter */
 int32_t enc_abz_read_count(unsigned axis_idx);
 
-/* Read single-turn normalized 12-bit angle [0..4095] for foc_observer_update_2k */
+/* Read native-resolution single-turn angle [0, 2*pi) rad + optional 12-bit display count.
+ * Lazy-inits hardware timer on first call; wrap-safe across 32-bit counter rollover. */
+bool enc_abz_read_rad(unsigned axis_idx, uint32_t cpr, float *mech_rad_out, uint16_t *raw_12b_out);
+
+/* ISR-safe O(1) float32 native-resolution angle read [0, 2*pi) rad for 20 kHz current loop.
+ * Requires prior initialization via enc_abz_ensure_init() / enc_abz_read_rad(). */
+bool enc_abz_read_rad_isr(unsigned axis_idx, uint32_t cpr, float *mech_rad_out);
+
+/* Read single-turn normalized 12-bit angle [0..4095] (legacy / telemetry helper) */
 bool enc_abz_read_12b(unsigned axis_idx, uint32_t cpr, uint16_t *raw_12b_out);
 
 #endif /* ENC_ABZ_H */

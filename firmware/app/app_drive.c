@@ -11,6 +11,7 @@
 #include "foc_axis.h"
 #include "foc_comp.h"
 #include "foc_feedback.h"
+#include "foc_math.h"
 #include "foc_stepcap.h"
 #include "sensor_iface.h"
 
@@ -292,8 +293,9 @@ void app_drive_poll_2k(void)
     }
 
     const uint32_t c0 = bsp_dwt_cycles();
-    uint16_t raw[2] = { 0U, 0U };
-    bool     ok[2]  = { false, false };
+    float    meas_rad[2] = { 0.0f, 0.0f };
+    uint16_t raw[2]      = { 0U, 0U };
+    bool     ok[2]       = { false, false };
 
     static uint32_t i2c_probe_div = 0U;
     ++i2c_probe_div;
@@ -313,13 +315,23 @@ void app_drive_poll_2k(void)
     }
     if (i2c_mask != 0U) {
         enc_as5600_read_mask(i2c_mask, raw, ok);
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (i2c_mask & (uint8_t)(1U << i)) {
+                meas_rad[i] = (float)(raw[i] & 0x0FFFU) * (FOC_TWO_PI / 4096.0f);
+            }
+        }
     }
     for (unsigned i = 0U; i < 2U; ++i) {
         const uint8_t st = g_drv[i].foc.cfg.sensor_type;
         if (st == (uint8_t)SENSOR_AS5600_I2C) { continue; }
         const foc_fb_ops_t *fb = foc_fb_get(st);
-        if ((fb != NULL) && (fb->kind == FOC_FB_KIND_ENCODER) && (fb->read_enc_2k != NULL)) {
-            ok[i] = fb->read_enc_2k((uint8_t)i, &g_drv[i].foc.cfg, &raw[i]);
+        if ((fb != NULL) && (fb->kind == FOC_FB_KIND_ENCODER)) {
+            if (fb->read_enc_rad_2k != NULL) {
+                ok[i] = fb->read_enc_rad_2k((uint8_t)i, &g_drv[i].foc.cfg, &meas_rad[i], &raw[i]);
+            } else if (fb->read_enc_2k != NULL) {
+                ok[i] = fb->read_enc_2k((uint8_t)i, &g_drv[i].foc.cfg, &raw[i]);
+                meas_rad[i] = (float)(raw[i] & 0x0FFFU) * (FOC_TWO_PI / 4096.0f);
+            }
         }
     }
 
@@ -328,7 +340,7 @@ void app_drive_poll_2k(void)
         const bool     active = (g_board.ax[i].bridge_on != 0U);
         uint8_t done_evt      = FOC_EVT_NONE;
         const axis_fault_t f  = foc_axis_step_2k(
-            &g_drv[i].foc, &g_board.ax[i], raw[i], ok[i], tick, active, &done_evt);
+            &g_drv[i].foc, &g_board.ax[i], meas_rad[i], raw[i], ok[i], tick, active, &done_evt);
         if (f != FAULT_NONE) {
             __disable_irq();
             if ((g_board.ax[i].state == AXIS_STEP_CAP) && (g_stepcap.axis_idx == i)) {

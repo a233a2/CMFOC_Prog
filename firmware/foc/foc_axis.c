@@ -147,6 +147,7 @@ void foc_axis_publish_fast_link(foc_axis_t *ax)
 
 axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
                               volatile axis_telem_t *t,
+                              float meas_rad,
                               uint16_t raw_12b,
                               bool read_ok,
                               uint32_t isr_tick,
@@ -173,8 +174,8 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
     const bool enc_required = bridge_active && (!is_sensorless) && (cmd->mode != MODE_OPEN) &&
                               (!locked_cur_state) &&
                               ((t->state != AXIS_MOTOR_ID) || (ax->motor_id.sensored != 0U));
-    const axis_fault_t obs_fault = foc_observer_update_2k(
-        e, cfg, raw_12b, read_ok, isr_tick, enc_required);
+    const axis_fault_t obs_fault = foc_observer_update_rad_2k(
+        e, cfg, meas_rad, raw_12b, read_ok, isr_tick, enc_required);
 
     if (!is_sensorless && !e->valid) {
         ax->fast.valid = 0U;
@@ -596,7 +597,14 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
             ax->cal_theta_e -= sweep_step;
             theta_e         = foc_wrap_pi(ax->cal_theta_e);
             if ((ax->cal_ticks % 20U) == 0U) {
-                const float mech_e = (float)e->dir * pp * e->frac_rad;
+                float mech_sample = e->frac_rad;
+                if ((fb != NULL) && (fb->read_enc_rad_20k != NULL)) {
+                    float live_rad = 0.0f;
+                    if (fb->read_enc_rad_20k(ax->axis_idx, cfg, &live_rad)) {
+                        mech_sample = live_rad;
+                    }
+                }
+                const float mech_e = (float)e->dir * pp * mech_sample;
                 const float diff   = foc_wrap_pi(ax->cal_theta_e - mech_e);
                 ax->cal_sum_sin   += foc_sinf(diff);
                 ax->cal_sum_cos   += foc_cosf(diff);
@@ -611,7 +619,14 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
             ax->cal_theta_e += sweep_step;
             theta_e         = foc_wrap_pi(ax->cal_theta_e);
             if ((ax->cal_ticks % 20U) == 0U) {
-                const float mech_e = (float)e->dir * pp * e->frac_rad;
+                float mech_sample = e->frac_rad;
+                if ((fb != NULL) && (fb->read_enc_rad_20k != NULL)) {
+                    float live_rad = 0.0f;
+                    if (fb->read_enc_rad_20k(ax->axis_idx, cfg, &live_rad)) {
+                        mech_sample = live_rad;
+                    }
+                }
+                const float mech_e = (float)e->dir * pp * mech_sample;
                 const float diff   = foc_wrap_pi(ax->cal_theta_e - mech_e);
                 ax->cal_sum_sin   += foc_sinf(diff);
                 ax->cal_sum_cos   += foc_cosf(diff);
@@ -699,10 +714,16 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
                                          (g_stepcap.kind == (uint8_t)STEP_KIND_CUR_Q)));
             float mech_now = 0.0f;
             if (fl->valid && fl->calibrated) {
-                const uint32_t age_ticks = isr_tick - fl->sample_tick;
-                const float dt_extrap    = fminf((float)age_ticks * BSP_PWM_DT_S, 0.002f) +
-                                           foc_clipf(cfg->enc_lag_us, 0.0f, 1500.0f) * 1.0e-6f;
-                mech_now                 = fl->frac_rad + fl->pll_omega * dt_extrap;
+                if ((fb != NULL) && (fb->read_enc_rad_20k != NULL) &&
+                    fb->read_enc_rad_20k(ax->axis_idx, cfg, &mech_now)) {
+                    /* Direct hardware timer read (e.g. CMFOC 3.1 ABZ): native CPR precision
+                     * with zero 2 kHz polling age and zero I2C lag over-compensation. */
+                } else {
+                    const uint32_t age_ticks = isr_tick - fl->sample_tick;
+                    const float dt_extrap    = fminf((float)age_ticks * BSP_PWM_DT_S, 0.002f) +
+                                               foc_clipf(cfg->enc_lag_us, 0.0f, 1500.0f) * 1.0e-6f;
+                    mech_now                 = fl->frac_rad + fl->pll_omega * dt_extrap;
+                }
                 theta_e                  = foc_wrap_pi((float)fl->dir * pp * mech_now + fl->elec_zero);
                 omega_e                  = pp * fl->omega_filt;
             } else if (locked_cur_op) {
