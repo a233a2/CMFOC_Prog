@@ -145,14 +145,15 @@ void app_cli_reply_params(unsigned i)
 {
     const foc_config_t  *c = &g_drv[i].foc.cfg;
     const foc_command_t *m = &g_drv[i].foc.cmd;
-    char buf[640];
+    char buf[768];
     int pos = snprintf(buf, sizeof(buf),
         "PARAMS M%u mode=%s sensor=%s pp=%u rs=%.3f ls_mh=%.3f flux_mwb=%.3f "
         "curmode=%s curbw=%.1f curkp=%.4f curki=%.1f spdkp=%.5f spdki=%.4f "
         "poskp=%.2f poskd=%.4f posmax=%.1f accel=%.0f pllbw=%.1f lpf=%.1f lag=%.0f "
         "ilim=%.2f vlim=%.1f ocp=%lu calA=%.2f maxrpm=%u ff=%u openvq=%.2f openrpm=%.1f "
         "smo_g=%.1f smo_i=%.2f smo_rpm=%.0f smo_pll=%.0f "
-        "flux_g=%.2f flux_i=%.2f flux_rpm=%.0f flux_pll=%.0f flux_slow=%.2f abz_cpr=%lu",
+        "flux_g=%.2f flux_i=%.2f flux_rpm=%.0f flux_pll=%.0f flux_slow=%.2f "
+        "ss_g=%.2f ss_i=%.2f ss_rpm=%.0f ss_adv=%.1f ss_mod=%u ss_ramp=%u ss_pll=%.0f ss_spd=%.2f abz_cpr=%lu",
         i + 1U, foc_mode_name((uint32_t)m->mode), sensor_type_name(c->sensor_type),
         (unsigned)c->pole_pairs, (double)c->rs_ohm, (double)(c->ls_h * 1000.0f),
         (double)(c->flux_wb * 1000.0f),
@@ -168,6 +169,9 @@ void app_cli_reply_params(unsigned i)
         (double)c->smo_handoff_rpm, (double)c->smo_pll_bw_hz,
         (double)c->flux_gain, (double)c->flux_i_start_a,
         (double)c->flux_handoff_rpm, (double)c->flux_pll_bw_hz, (double)c->flux_gain_slow,
+        (double)c->ss_gain, (double)c->ss_i_start_a, (double)c->ss_handoff_rpm,
+        (double)c->ss_adv_deg, (unsigned)c->ss_mod_mode, (unsigned)c->ss_ramp_ms,
+        (double)c->ss_pll_bw_hz, (double)c->ss_spd_scale,
         (unsigned long)c->abz_cpr);
     if ((c->sensor_type >= (uint8_t)SENSOR_USER_BASE) && (pos > 0) && ((size_t)pos < sizeof(buf) - 96U)) {
         pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
@@ -333,6 +337,7 @@ void app_cli_reply_help(void)
         "  MOTOR <m> <pp> <Rs> <Ls_mH> <flux_mWb> | SENSOR <m> <NAME|ALIAS|ID> | SENSOR LIST\r\n"
         "  FBPARAM <m> <SHOW|RESET|SET v0..v7|<idx|name> <val>>\r\n"
         "  SMO <m> <gain_V> <i_start_A> <handoff_rpm> [pll_hz] | FLUX <m> <gain> <i_start_A> <handoff_rpm> [pll_hz] [gain_slow] | ABZ <m> <cpr>\r\n"
+        "  SIXSTEP <m> <gain> <i_start_A> <handoff_rpm> [adv_deg] [mod] [ramp_ms] [pll_hz] [spd_scale]\r\n"
         "  TUNE <m> <CUR bw|CURPI kp ki|SPD kp ki [acc]|POS kp kd [vmax]|OBS pll lpf [lag]|FF 0|1>\r\n"
         "  LIMIT <m> <iq_A> [vlim_V] [ocp_mA] [cal_A] [max_rpm] | MAXRPM <m> <0|rpm> | HPMODE [0|1] | DEFAULTS [m] | CAL <m> | SAVE | LOAD | ERASE\r\n"
         "  COGCAL <1|2> | COGCLEAR [m] | COGGAIN <m> <g> | COGDUMP <1|2>\r\n"

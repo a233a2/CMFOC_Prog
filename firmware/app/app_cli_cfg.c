@@ -16,6 +16,7 @@
 #include "flash_store.h"
 #include "foc_feedback.h"
 #include "foc_flux_obs.h"
+#include "foc_sixstep.h"
 #include "foc_smo.h"
 #include "proto_can.h"
 #include "sensor_iface.h"
@@ -444,6 +445,55 @@ bool app_cli_cfg_try_handle(const char *s)
         sync_sensorless_models(mask);
         (void)snprintf(reply, sizeof(reply), "OK SENSOR=%s id=%u mask=%lu\r\n",
                        sensor_type_name(ntype), (unsigned)ntype, (unsigned long)mask);
+        (void)bsp_uart_puts(reply);
+        return true;
+    }
+
+    if (strncmp(s, "SIXSTEP ", 8U) == 0) {
+        if (app_any_bridge_active()) { (void)bsp_uart_puts("ERR STOP_FIRST\r\n"); return true; }
+        const char *p = s + 8;
+        const uint32_t mask = app_cli_parse_axis_mask(&p);
+        char *ep = NULL;
+        const float gain     = strtof(p, &ep);
+        const float istart_a = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float ho_rpm   = (ep != NULL) ? strtof(ep, &ep) : 0.0f;
+        const float adv_deg  = ((ep != NULL) && (*app_cli_skip_ws(ep) != '\0')) ? strtof(ep, &ep) : FOC_DEF_SS_ADV_DEG;
+        const uint32_t mod_m = ((ep != NULL) && (*app_cli_skip_ws(ep) != '\0')) ? (uint32_t)strtoul(ep, &ep, 10) : (uint32_t)FOC_DEF_SS_MOD_MODE;
+        const uint32_t rmp_m = ((ep != NULL) && (*app_cli_skip_ws(ep) != '\0')) ? (uint32_t)strtoul(ep, &ep, 10) : (uint32_t)FOC_DEF_SS_RAMP_MS;
+        const float pll_hz   = ((ep != NULL) && (*app_cli_skip_ws(ep) != '\0')) ? strtof(ep, &ep) : FOC_DEF_SS_PLL_BW_HZ;
+        const float spd_sc   = ((ep != NULL) && (*app_cli_skip_ws(ep) != '\0')) ? strtof(ep, NULL) : FOC_DEF_SS_SPD_SCALE;
+        if ((mask == 0U) || (gain < 0.10f) || (gain > 10.0f) ||
+            (istart_a < 0.10f) || (istart_a > BSP_HARD_CAL_A) ||
+            (ho_rpm < 60.0f) || (ho_rpm > 3000.0f) ||
+            (adv_deg < 0.0f) || (adv_deg > 25.0f) ||
+            (mod_m > 1U) || (rmp_m < 150U) || (rmp_m > 3000U) ||
+            (pll_hz < 15.0f) || (pll_hz > 350.0f) ||
+            (spd_sc < 0.05f) || (spd_sc > 2.00f)) {
+            (void)bsp_uart_puts("ERR SIXSTEP <1|2|ALL> <gain[0.1..10]> <i_start_A[0.1..hard_cal]> <handoff_rpm[60..3000]> [adv_deg[0..25]] [mod[0|1]] [ramp_ms[150..3000]] [pll_hz[15..350]] [spd_scale[0.05..2]]\r\n");
+            return true;
+        }
+        __disable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) {
+                foc_config_t *c   = &g_drv[i].foc.cfg;
+                c->ss_gain        = gain;
+                c->ss_i_start_a   = istart_a;
+                c->ss_handoff_rpm = ho_rpm;
+                c->ss_adv_deg     = adv_deg;
+                c->ss_mod_mode    = (uint8_t)mod_m;
+                c->ss_ramp_ms     = (uint16_t)rmp_m;
+                c->ss_pll_bw_hz   = pll_hz;
+                c->ss_spd_scale   = spd_sc;
+            }
+        }
+        __enable_irq();
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (mask & (1U << i)) { foc_sixstep_sync_model(&g_drv[i].foc.sixstep, &g_drv[i].foc.cfg); }
+        }
+        (void)snprintf(reply, sizeof(reply),
+                       "OK SIXSTEP gain=%.2f istart=%.2fA handoff=%.0fRPM adv=%.1fdeg mod=%lu ramp=%lums pll=%.0fHz spd=%.2f\r\n",
+                       (double)gain, (double)istart_a, (double)ho_rpm, (double)adv_deg,
+                       (unsigned long)mod_m, (unsigned long)rmp_m, (double)pll_hz, (double)spd_sc);
         (void)bsp_uart_puts(reply);
         return true;
     }

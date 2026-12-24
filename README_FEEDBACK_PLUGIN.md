@@ -34,7 +34,7 @@ When asked to register a new algorithm (e.g., **HFI**, **EKF**, **Active Flux**,
    ```
 5. **Flash & verify via UART CLI (1.5 Mbps) or CMFOC Studio:**
    ```text
-   FBSOURCES                     # Confirm your algorithm appears with id >= 5 & hw_ok=1
+   FBSOURCES                     # Confirm your algorithm appears with id >= 6 & hw_ok=1
    SENSOR 1 MY_ALGO              # Switch M1 to your algorithm (motor must be stopped)
    FBPARAM 1 SHOW                # Inspect default fb_param[0..7] values & names
    FBPARAM 1 GAIN 1.5            # Tune parameters live by name or index (0..7)
@@ -43,7 +43,7 @@ When asked to register a new algorithm (e.g., **HFI**, **EKF**, **Active Flux**,
    START 1
    STATUS                        # Inspect stage, ISR cycles (cyc), and err=...mrad vs physical encoder
    STOP 1
-   SAVE                          # Persist sensor_type & fb_param[0..7] to Bank 1 Flash (CMF5)
+   SAVE                          # Persist sensor_type & fb_param[0..7] to Bank 1 Flash (CMF6)
    ```
 
 ---
@@ -60,12 +60,12 @@ When asked to register a new algorithm (e.g., **HFI**, **EKF**, **Active Flux**,
 ### Core Files You DO NOT NEED TO TOUCH (Read-Only References)
 | Path | Role |
 | --- | --- |
-| `firmware/foc/foc_feedback.h` / `.c` | Registry API, `foc_fb_ops_t` contract, and built-in adapters (`AS5600`/`SPI`/`ABZ`/`SMO`/`FLUX`) |
-| `firmware/foc/foc_smo.c`, `foc_flux_obs.c` | Battle-tested production references for 20 kHz sensorless observers (ZOH voltage averaging, startup FSM, PLL, auto-reversal) |
+| `firmware/foc/foc_feedback.h` / `.c` | Registry API, `foc_fb_ops_t` contract, and built-in adapters (`AS5600`/`SPI`/`ABZ`/`SMO`/`FLUX`/`SIXSTEP`) |
+| `firmware/foc/foc_smo.c`, `foc_flux_obs.c`, `foc_sixstep.c` | Battle-tested production references for 20–30 kHz sensorless observers & direct-voltage 6-step hex commutation |
 | `firmware/devices/enc_spi.c`, `enc_abz.c` | Production references for 2 kHz physical encoders |
 | `firmware/foc/foc_axis.c` | Dispatches `step_20k`, `vd_inj`/`vq_inj`, `record_voltage_20k`, `snapshot_2k`, `request_reversal`, and shadow encoder error |
 | `firmware/app/app_cli_cfg.c` & `app_cli_reply.c` | Automatically handles `FBSOURCES`, `SENSOR <m> <NAME\|ALIAS\|ID>`, `FBPARAM`, `STATUS`, `PARAMS` |
-| `firmware/devices/flash_store.c` | Automatically persists `sensor_type` (ID `5..15`) & `fb_param[0..7]` in Bank 1 Flash (`CMF5`, auto-migrates `CMF2/3/4`) |
+| `firmware/devices/flash_store.c` | Automatically persists `sensor_type` (ID `6..15`) & `fb_param[0..7]` in Bank 1 Flash (`CMF6`, auto-migrates `CMF2/3/4/5`) |
 | `tools/build.ps1` & `.eide/eide.yml` | Automatically compiles all `.c` files placed inside `firmware/user_algos/` |
 
 ### Built-in & User Feedback Source ID Table
@@ -76,10 +76,10 @@ When asked to register a new algorithm (e.g., **HFI**, **EKF**, **Active Flux**,
 | `2` | `SENSOR_ABZ_ENC` | `ABZ` | — | `FOC_FB_KIND_ENCODER` (CMFOC 3.1 only) |
 | `3` | `SENSOR_SENSORLESS_SMO` | `SENSORLESS` | `SMO` | `FOC_FB_KIND_SENSORLESS` |
 | `4` | `SENSOR_SENSORLESS_FLUX` | `FLUX` | `NFO`, `ORTEGA` | `FOC_FB_KIND_SENSORLESS` |
-| `5` | `g_fb_sixstep_ops` (bundled) | `SIXSTEP` | `BLDC6`, `HS6` | `FOC_FB_KIND_SENSORLESS` (high-speed 6-step hex + auto-timing) |
-| `6..15` | `SENSOR_USER_BASE+1` .. `15` | User-defined (`FOC_FB_ID_AUTO` recommended) | Up to 3 | `ENCODER` or `SENSORLESS` |
+| `5` | `SENSOR_SENSORLESS_SIXSTEP` | `SIXSTEP` | `BLDC6`, `HS6` | `FOC_FB_KIND_SENSORLESS` (built-in high-speed 6-step hex + auto-timing) |
+| `6..15` | `SENSOR_USER_BASE` .. `15` | User-defined (`FOC_FB_ID_AUTO` recommended) | Up to 3 | `ENCODER` or `SENSORLESS` |
 
-> **Tip:** Set `.id = FOC_FB_ID_AUTO` (`0xFFU`) unless your external tooling requires a pinned numeric ID in `5..15`. Names and aliases MUST be **UPPERCASE ASCII** (no spaces), because the UART CLI uppercases incoming commands before lookup.
+> **Tip:** Set `.id = FOC_FB_ID_AUTO` (`0xFFU`) unless your external tooling requires a pinned numeric ID in `6..15`. Names and aliases MUST be **UPPERCASE ASCII** (no spaces), because the UART CLI uppercases incoming commands before lookup.
 
 ---
 

@@ -66,7 +66,17 @@
 #define FOC_DEF_FLUX_GAIN_SLOW   0.20f      /* Low-duty adaptive gain floor [0.05..1.0] */
 
 /* ---- Phase 6 User-Registered Feedback Source Generic Parameter Bank ----- */
-#define FOC_FB_USER_PARAM_COUNT  8U         /* 8 x float32 per axis, Flash-persisted (CMF5) */
+#define FOC_FB_USER_PARAM_COUNT  8U         /* 8 x float32 per axis, Flash-persisted (CMF5+) */
+
+/* ---- Built-in High-Speed Sensorless Six-Step Commutation Defaults ------- */
+#define FOC_DEF_SS_GAIN          1.00f      /* Virtual-flux observer Ortega radial gain [0.1..10.0] */
+#define FOC_DEF_SS_ISTART_A      0.60f      /* Align & I/f startup current [A] */
+#define FOC_DEF_SS_HANDOFF_RPM   500.0f     /* I/f -> 6-step closed-loop handoff speed [RPM] */
+#define FOC_DEF_SS_ADV_DEG       0.0f       /* Extra high-speed electronic advance [deg] (0 = auto-MTPA) */
+#define FOC_DEF_SS_MOD_MODE      1U         /* 0 = forced 6-step hex at all speeds, 1 = auto smooth-to-6-step hex */
+#define FOC_DEF_SS_RAMP_MS       600U       /* Open-loop startup ramp duration [ms] */
+#define FOC_DEF_SS_PLL_BW_HZ     65.0f      /* Angle/speed tracking PLL bandwidth [Hz] */
+#define FOC_DEF_SS_SPD_SCALE     0.50f      /* Outer 2 kHz speed PI scale factor */
 
 typedef enum {
     AXIS_CALIBRATE_ADC = 0U,
@@ -184,6 +194,17 @@ typedef struct {
 
     /* Phase 6: Generic persistent parameters for user-registered feedback sources */
     float    fb_param[FOC_FB_USER_PARAM_COUNT];
+
+    /* Built-in High-Speed Sensorless Six-Step Commutation Configuration (CMF6) */
+    float    ss_gain;           /* Virtual-flux Ortega radial gain [0.1..10.0] */
+    float    ss_i_start_a;      /* Align & I/f startup current [A] */
+    float    ss_handoff_rpm;    /* I/f -> 6-step closed-loop handoff speed [RPM] */
+    float    ss_adv_deg;        /* Extra high-speed electronic advance [deg] [0..25] */
+    float    ss_pll_bw_hz;      /* High-speed PLL bandwidth [Hz] [15..350] */
+    float    ss_spd_scale;      /* Outer 2 kHz speed PI scale factor [0.05..2.0] */
+    uint16_t ss_ramp_ms;        /* Startup ramp duration [ms] [150..3000] */
+    uint8_t  ss_mod_mode;       /* 0 = 6-step hex square wave, 1 = smooth HS hex */
+    uint8_t  ss_reserved;
 } foc_config_t;
 
 /* 256-bin Bidirectional ILC Anti-Cogging Table & Calibration State */

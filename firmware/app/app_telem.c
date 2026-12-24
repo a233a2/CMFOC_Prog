@@ -85,10 +85,12 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
     p->t1_c10    = app_clip_i16(bsp_temp_get_c10(0U));
     p->t2_c10    = app_clip_i16(bsp_temp_get_c10(1U));
     const bool thermal_derating = (g_bsp_thermal_scale[0] < 0.995f) || (g_bsp_thermal_scale[1] < 0.995f);
-    const bool m1_flux = (g_drv[0].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
-    const bool m2_flux = (g_drv[1].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
-    const bool m1_user = (g_drv[0].foc.cfg.sensor_type >= (uint8_t)SENSOR_USER_BASE);
-    const bool m2_user = (g_drv[1].foc.cfg.sensor_type >= (uint8_t)SENSOR_USER_BASE);
+    const bool m1_flux    = (g_drv[0].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
+    const bool m2_flux    = (g_drv[1].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX);
+    const bool m1_sixstep = (g_drv[0].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_SIXSTEP);
+    const bool m2_sixstep = (g_drv[1].foc.cfg.sensor_type == (uint8_t)SENSOR_SENSORLESS_SIXSTEP);
+    const bool m1_user    = (g_drv[0].foc.cfg.sensor_type >= (uint8_t)SENSOR_USER_BASE);
+    const bool m2_user    = (g_drv[1].foc.cfg.sensor_type >= (uint8_t)SENSOR_USER_BASE);
     p->board_flags = (uint16_t)(
         (g_board.fault_pin   ? 0x0001U : 0x0000U) |
         (g_flash_loaded      ? 0x0002U : 0x0000U) |
@@ -100,7 +102,9 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
         (m1_flux             ? 0x0100U : 0x0000U) |
         (m2_flux             ? 0x0200U : 0x0000U) |
         (m1_user             ? 0x0400U : 0x0000U) |
-        (m2_user             ? 0x0800U : 0x0000U));
+        (m2_user             ? 0x0800U : 0x0000U) |
+        (m1_sixstep          ? 0x1000U : 0x0000U) |
+        (m2_sixstep          ? 0x2000U : 0x0000U));
 
     for (unsigned i = 0U; i < 2U; ++i) {
         axis_telem_t a;
@@ -116,7 +120,8 @@ static void build_telem_payload(proto_telem_payload_t *p, uint32_t now_ms)
         uint8_t stype_wire;
         if (cfg->sensor_type >= (uint8_t)SENSOR_USER_BASE) {
             stype_wire = sensor_type_is_sensorless(cfg->sensor_type) ? 3U : 0U;
-        } else if (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX) {
+        } else if ((cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_FLUX) ||
+                   (cfg->sensor_type == (uint8_t)SENSOR_SENSORLESS_SIXSTEP)) {
             stype_wire = 3U;
         } else {
             stype_wire = cfg->sensor_type & 0x03U;

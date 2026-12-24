@@ -107,8 +107,9 @@ class TuningTab(QWidget):
         grid.addWidget(self._build_encoder_observer_card(), 2, 0)
         grid.addWidget(self._build_smo_card(), 2, 1)
         grid.addWidget(self._build_flux_obs_card(), 3, 0, 1, 2)
-        grid.addWidget(self._build_pwm_hw_card(), 4, 0, 1, 2)
-        grid.setRowStretch(5, 1)
+        grid.addWidget(self._build_sixstep_card(), 4, 0, 1, 2)
+        grid.addWidget(self._build_pwm_hw_card(), 5, 0, 1, 2)
+        grid.setRowStretch(6, 1)
 
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
@@ -144,6 +145,7 @@ class TuningTab(QWidget):
         self._cmb_sensor.addItem("AS5600 (I2C 12-bit 磁编码器 · 3.0/3.1)", "AS5600")
         self._cmb_sensor.addItem("无感 SMO 滑模观测器 + PLL (双向自启动)", "SENSORLESS")
         self._cmb_sensor.addItem("无感非线性磁链观测器 (VESC Ortega + PLL)", "FLUX")
+        self._cmb_sensor.addItem("无感高速方波六步换相 (Six-Step + 六边形过调制)", "SIXSTEP")
         self._cmb_sensor.addItem("SPI0 14-bit 磁编码器 (MT6701 / AS5048A)", "SPI")
         self._cmb_sensor.addItem("ABZ 32-bit 硬件伺服编码器 (CMFOC 3.1)", "ABZ")
         self._cmb_sensor.currentIndexChanged.connect(self._update_sensor_hints)
@@ -600,9 +602,97 @@ class TuningTab(QWidget):
             f"VESC 等效 γ = {gamma_vesc:.2e} · 径向极点 {1000.0 * g:.0f} rad/s · 低速下限 {slow * 100.0:.0f}%"
         )
 
+    def _build_sixstep_card(self) -> QFrame:
+        f, lay = self._card(
+            "8. 无感高速方波六步换相（Six-Step + 自动进角 + 六边形过调制）",
+            "专为高速低阻低感无刷电机设计（如 X2212 / X2206）：精确径向虚拟磁链观测器 + 自动 Id=0 进角伺服 + 伏秒精确子拍六步换相 + 峰值电流软折返保护",
+        )
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+
+        self._spn_ss_g = QDoubleSpinBox()
+        self._spn_ss_g.setRange(0.10, 10.00)
+        self._spn_ss_g.setDecimals(2)
+        self._spn_ss_g.setSingleStep(0.10)
+        self._spn_ss_g.setValue(1.00)
+
+        self._spn_ss_i = QDoubleSpinBox()
+        self._spn_ss_i.setRange(0.10, 0.80)
+        self._spn_ss_i.setDecimals(2)
+        self._spn_ss_i.setSingleStep(0.05)
+        self._spn_ss_i.setSuffix(" A")
+        self._spn_ss_i.setValue(0.60)
+
+        self._spn_ss_rpm = QDoubleSpinBox()
+        self._spn_ss_rpm.setRange(60.0, 3000.0)
+        self._spn_ss_rpm.setDecimals(0)
+        self._spn_ss_rpm.setSingleStep(50.0)
+        self._spn_ss_rpm.setSuffix(" RPM")
+        self._spn_ss_rpm.setValue(500.0)
+
+        self._spn_ss_adv = QDoubleSpinBox()
+        self._spn_ss_adv.setRange(0.0, 25.0)
+        self._spn_ss_adv.setDecimals(1)
+        self._spn_ss_adv.setSingleStep(1.0)
+        self._spn_ss_adv.setSuffix(" °")
+        self._spn_ss_adv.setValue(0.0)
+        self._spn_ss_adv.setToolTip("0° = 自动 MTPA (Id=0) 进角伺服；正值额外叠加强弱磁超前角")
+
+        self._cmb_ss_mod = QComboBox()
+        self._cmb_ss_mod.addItem("0: 纯六步方波 (Forced 180° 6-Step)", 0)
+        self._cmb_ss_mod.addItem("1: 平滑高速六边形过调制 (推荐)", 1)
+        self._cmb_ss_mod.setCurrentIndex(1)
+
+        self._spn_ss_ramp = QSpinBox()
+        self._spn_ss_ramp.setRange(150, 3000)
+        self._spn_ss_ramp.setSingleStep(50)
+        self._spn_ss_ramp.setSuffix(" ms")
+        self._spn_ss_ramp.setValue(600)
+
+        self._spn_ss_pll = QDoubleSpinBox()
+        self._spn_ss_pll.setRange(15.0, 350.0)
+        self._spn_ss_pll.setDecimals(0)
+        self._spn_ss_pll.setSingleStep(5.0)
+        self._spn_ss_pll.setSuffix(" Hz")
+        self._spn_ss_pll.setValue(65.0)
+
+        self._spn_ss_spd = QDoubleSpinBox()
+        self._spn_ss_spd.setRange(0.05, 2.00)
+        self._spn_ss_spd.setDecimals(2)
+        self._spn_ss_spd.setSingleStep(0.05)
+        self._spn_ss_spd.setValue(0.50)
+
+        g.addWidget(QLabel("观测器增益 Gain:"), 0, 0)
+        g.addWidget(self._spn_ss_g, 0, 1)
+        g.addWidget(QLabel("启动电流 I_start:"), 0, 2)
+        g.addWidget(self._spn_ss_i, 0, 3)
+        g.addWidget(QLabel("切入转速 Handoff:"), 0, 4)
+        g.addWidget(self._spn_ss_rpm, 0, 5)
+        g.addWidget(QLabel("额外进角 Adv:"), 1, 0)
+        g.addWidget(self._spn_ss_adv, 1, 1)
+        g.addWidget(QLabel("调制模式:"), 1, 2)
+        g.addWidget(self._cmb_ss_mod, 1, 3)
+        g.addWidget(QLabel("斜坡时间 Ramp:"), 1, 4)
+        g.addWidget(self._spn_ss_ramp, 1, 5)
+        g.addWidget(QLabel("高速 PLL 带宽:"), 2, 0)
+        g.addWidget(self._spn_ss_pll, 2, 1)
+        g.addWidget(QLabel("速度环缩放:"), 2, 2)
+        g.addWidget(self._spn_ss_spd, 2, 3)
+        lay.addLayout(g)
+
+        row = QHBoxLayout()
+        btn_ss = QPushButton("应用六步换相参数")
+        btn_ss.setObjectName("PrimaryBtn")
+        btn_ss.clicked.connect(self._apply_sixstep)
+        row.addWidget(btn_ss)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return f
+
     def _build_pwm_hw_card(self) -> QFrame:
         f, lay = self._card(
-            "8. PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
+            "9. PWM 载波频率 & 硬件死区配置（板级全局 · 需停机修改）",
             "双路 180° 错相中心对齐 PWM（10–30 kHz）与硬件互补死区（100–1500 ns，4 段 DTCFG 向上安全取整）；改后点击「保存到 Flash」可掉电记忆",
         )
         g = QGridLayout()
@@ -688,6 +778,7 @@ class TuningTab(QWidget):
         self._spn_cala.setMaximum(self._hard_cal_a)
         self._spn_smo_i.setMaximum(self._hard_cal_a)
         self._spn_flux_i.setMaximum(self._hard_cal_a)
+        self._spn_ss_i.setMaximum(self._hard_cal_a)
         tag = "🔥 高功率" if self._hp_mode else "标准"
         self._lbl_hard.setText(
             f"[{tag}] Iq≤{self._hard_iq_a:.2f}A · OCP≤{self._hard_ocp_ma}mA · "
@@ -766,6 +857,16 @@ class TuningTab(QWidget):
         self._send(
             f"FLUX {ax} {self._spn_flux_g.value():.2f} {self._spn_flux_i.value():.2f} "
             f"{self._spn_flux_rpm.value():.0f} {self._spn_flux_pll.value():.0f} {self._spn_flux_slow.value():.2f}"
+        )
+        self._send("PARAMS ALL")
+
+    def _apply_sixstep(self) -> None:
+        ax = self._axis_token()
+        mod = int(self._cmb_ss_mod.currentData() or 0)
+        self._send(
+            f"SIXSTEP {ax} {self._spn_ss_g.value():.2f} {self._spn_ss_i.value():.2f} "
+            f"{self._spn_ss_rpm.value():.0f} {self._spn_ss_adv.value():.1f} "
+            f"{mod} {self._spn_ss_ramp.value()} {self._spn_ss_pll.value():.0f} {self._spn_ss_spd.value():.2f}"
         )
         self._send("PARAMS ALL")
 
@@ -888,7 +989,7 @@ class TuningTab(QWidget):
                 fb_id = int(kv.get("id", "-1"))
             except ValueError:
                 fb_id = -1
-            if fb_id >= 5 and hw_ok == "1" and name and self._cmb_sensor.findData(name) < 0:
+            if fb_id >= 6 and hw_ok == "1" and name and self._cmb_sensor.findData(name) < 0:
                 tag = "无感" if kind == "SENSORLESS" else "有感"
                 self._cmb_sensor.addItem(f"自定义反馈源: {name} ({tag} · ID={fb_id})", name)
             return
@@ -980,6 +1081,22 @@ class TuningTab(QWidget):
                     self._spn_flux_pll.setValue(float(kv["flux_pll"]))
                 if "flux_slow" in kv:
                     self._spn_flux_slow.setValue(float(kv["flux_slow"]))
+                if "ss_g" in kv:
+                    self._spn_ss_g.setValue(float(kv["ss_g"]))
+                if "ss_i" in kv:
+                    self._spn_ss_i.setValue(float(kv["ss_i"]))
+                if "ss_rpm" in kv:
+                    self._spn_ss_rpm.setValue(float(kv["ss_rpm"]))
+                if "ss_adv" in kv:
+                    self._spn_ss_adv.setValue(float(kv["ss_adv"]))
+                if "ss_mod" in kv:
+                    self._cmb_ss_mod.setCurrentIndex(1 if int(kv["ss_mod"]) != 0 else 0)
+                if "ss_ramp" in kv:
+                    self._spn_ss_ramp.setValue(int(kv["ss_ramp"]))
+                if "ss_pll" in kv:
+                    self._spn_ss_pll.setValue(float(kv["ss_pll"]))
+                if "ss_spd" in kv:
+                    self._spn_ss_spd.setValue(float(kv["ss_spd"]))
                 if "abz_cpr" in kv:
                     self._spn_abz_cpr.setValue(int(kv["abz_cpr"]))
                 self._update_flux_gamma_hint()

@@ -8,7 +8,8 @@
 #include "foc_comp.h"
 #include "foc_feedback.h"
 
-#define FLASH_STORE_MAGIC     0x434D4635U /* "CMF5" (Phase 6 cfg + user feedback plugin fb_param[8]) */
+#define FLASH_STORE_MAGIC     0x434D4636U /* "CMF6" (Built-in Six-Step + user fb_param[8]) */
+#define FLASH_STORE_MAGIC_V5  0x434D4635U /* "CMF5" (Phase 6 legacy auto-migration) */
 #define FLASH_STORE_MAGIC_V4  0x434D4634U /* "CMF4" (Phase 5 legacy auto-migration) */
 #define FLASH_STORE_MAGIC_V3  0x434D4633U /* "CMF3" (Phase 4 legacy auto-migration) */
 #define FLASH_STORE_MAGIC_V2  0x434D4632U /* "CMF2" (Phase 3 legacy auto-migration) */
@@ -214,6 +215,33 @@ typedef struct {
 } flash_blob_v4_t;
 
 typedef struct {
+    foc_config_v4_t cfg;
+    float           fb_param[FOC_FB_USER_PARAM_COUNT];
+} foc_config_v5_t;
+
+typedef struct {
+    foc_config_v5_t cfg;
+    uint8_t         enc_calibrated;
+    int8_t          enc_dir;
+    uint8_t         reserved[2];
+    float           elec_zero;
+    float           cal_err_deg;
+} flash_axis_rec_v5_t;
+
+typedef struct {
+    uint32_t            magic;
+    uint16_t            proto_ver;
+    uint16_t            hw_rev;
+    uint32_t            size;
+    uint32_t            save_count;
+    uint32_t            crc32;
+    uint16_t            pwm_hz;
+    uint16_t            deadtime_ns;
+    flash_axis_rec_v5_t ax[2];
+    can_proto_cfg_t     can;
+} flash_blob_v5_t;
+
+typedef struct {
     foc_config_t cfg;
     uint8_t      enc_calibrated;
     int8_t       enc_dir;
@@ -376,6 +404,19 @@ static bool validate_flash_blob(const flash_blob_t *fb)
     return (expected == fb->crc32);
 }
 
+static bool validate_flash_blob_v5(const flash_blob_v5_t *fb)
+{
+    if ((fb->magic != FLASH_STORE_MAGIC_V5) ||
+        (fb->proto_ver != CMFOC_PROTO_VER_U16) ||
+        (fb->size != sizeof(flash_blob_v5_t))) {
+        return false;
+    }
+    const uint32_t payload_offset = (uint32_t)((uintptr_t)&fb->ax[0] - (uintptr_t)fb);
+    const uint32_t payload_len    = (uint32_t)sizeof(flash_blob_v5_t) - payload_offset;
+    const uint32_t expected       = calc_crc32((const uint8_t *)&fb->ax[0], payload_len);
+    return (expected == fb->crc32);
+}
+
 static bool validate_flash_blob_v4(const flash_blob_v4_t *fb)
 {
     if ((fb->magic != FLASH_STORE_MAGIC_V4) ||
@@ -475,6 +516,30 @@ static void apply_axis_record(const flash_axis_rec_t *r, foc_axis_t *ax, volatil
         if (!isfinite(ax->cfg.flux_gain_slow) || (ax->cfg.flux_gain_slow < 0.05f) || (ax->cfg.flux_gain_slow > 1.0f)) {
             ax->cfg.flux_gain_slow = FOC_DEF_FLUX_GAIN_SLOW;
         }
+        if (!isfinite(ax->cfg.ss_gain) || (ax->cfg.ss_gain < 0.10f) || (ax->cfg.ss_gain > 10.0f)) {
+            ax->cfg.ss_gain = FOC_DEF_SS_GAIN;
+        }
+        if (!isfinite(ax->cfg.ss_i_start_a) || (ax->cfg.ss_i_start_a < 0.10f) || (ax->cfg.ss_i_start_a > BSP_HP_HARD_CAL_A)) {
+            ax->cfg.ss_i_start_a = FOC_DEF_SS_ISTART_A;
+        }
+        if (!isfinite(ax->cfg.ss_handoff_rpm) || (ax->cfg.ss_handoff_rpm < 60.0f) || (ax->cfg.ss_handoff_rpm > 3000.0f)) {
+            ax->cfg.ss_handoff_rpm = FOC_DEF_SS_HANDOFF_RPM;
+        }
+        if (!isfinite(ax->cfg.ss_adv_deg) || (ax->cfg.ss_adv_deg < 0.0f) || (ax->cfg.ss_adv_deg > 25.0f)) {
+            ax->cfg.ss_adv_deg = FOC_DEF_SS_ADV_DEG;
+        }
+        if (!isfinite(ax->cfg.ss_pll_bw_hz) || (ax->cfg.ss_pll_bw_hz < 15.0f) || (ax->cfg.ss_pll_bw_hz > 350.0f)) {
+            ax->cfg.ss_pll_bw_hz = FOC_DEF_SS_PLL_BW_HZ;
+        }
+        if (!isfinite(ax->cfg.ss_spd_scale) || (ax->cfg.ss_spd_scale < 0.05f) || (ax->cfg.ss_spd_scale > 2.00f)) {
+            ax->cfg.ss_spd_scale = FOC_DEF_SS_SPD_SCALE;
+        }
+        if ((ax->cfg.ss_ramp_ms < 150U) || (ax->cfg.ss_ramp_ms > 3000U)) {
+            ax->cfg.ss_ramp_ms = FOC_DEF_SS_RAMP_MS;
+        }
+        if (ax->cfg.ss_mod_mode > 1U) {
+            ax->cfg.ss_mod_mode = FOC_DEF_SS_MOD_MODE;
+        }
         if (!foc_fb_validate_params(ax->cfg.sensor_type, ax->cfg.fb_param)) {
             foc_fb_apply_default_params(ax->cfg.sensor_type, ax->cfg.fb_param);
         }
@@ -523,6 +588,7 @@ bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
     }
     refresh_cached_info();
     const flash_blob_t    *fb  = (const flash_blob_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
+    const flash_blob_v5_t *fb5 = (const flash_blob_v5_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v4_t *fb4 = (const flash_blob_v4_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v3_t *fb3 = (const flash_blob_v3_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v2_t *fb2 = (const flash_blob_v2_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
@@ -542,6 +608,32 @@ bool flash_store_load(foc_axis_t *ax0, volatile axis_telem_t *t0,
             }
             if ((fb->deadtime_ns >= BSP_DEADTIME_MIN_NS) && (fb->deadtime_ns <= BSP_DEADTIME_MAX_NS)) {
                 board_cfg->deadtime_ns = fb->deadtime_ns;
+            }
+        }
+    } else if (fb5->magic == FLASH_STORE_MAGIC_V5) {
+        /* Seamless migration from Phase 6 ("CMF5") Bank 1 Page 0 */
+        g_save_count = fb5->save_count;
+        flash_axis_rec_t tmp[2];
+        for (unsigned i = 0U; i < 2U; ++i) {
+            memset(&tmp[i], 0, sizeof(tmp[i]));
+            foc_config_set_defaults(&tmp[i].cfg);
+            memcpy(&tmp[i].cfg, &fb5->ax[i].cfg, sizeof(foc_config_v5_t));
+            tmp[i].enc_calibrated = fb5->ax[i].enc_calibrated;
+            tmp[i].enc_dir        = fb5->ax[i].enc_dir;
+            tmp[i].elec_zero      = fb5->ax[i].elec_zero;
+            tmp[i].cal_err_deg    = fb5->ax[i].cal_err_deg;
+        }
+        apply_axis_record(&tmp[0], ax0, t0);
+        apply_axis_record(&tmp[1], ax1, t1);
+        if (can_cfg != NULL) {
+            *can_cfg = fb5->can;
+        }
+        if (board_cfg != NULL) {
+            if ((fb5->pwm_hz >= BSP_PWM_MIN_HZ) && (fb5->pwm_hz <= BSP_PWM_MAX_HZ)) {
+                board_cfg->pwm_hz = fb5->pwm_hz;
+            }
+            if ((fb5->deadtime_ns >= BSP_DEADTIME_MIN_NS) && (fb5->deadtime_ns <= BSP_DEADTIME_MAX_NS)) {
+                board_cfg->deadtime_ns = fb5->deadtime_ns;
             }
         }
     } else if (fb4->magic == FLASH_STORE_MAGIC_V4) {
@@ -707,23 +799,26 @@ bool flash_store_save(const foc_axis_t *ax0, const foc_axis_t *ax1,
 static void refresh_cached_info(void)
 {
     const flash_blob_t     *fb  = (const flash_blob_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
+    const flash_blob_v5_t  *fb5 = (const flash_blob_v5_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v4_t  *fb4 = (const flash_blob_v4_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v3_t  *fb3 = (const flash_blob_v3_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_blob_v2_t  *fb2 = (const flash_blob_v2_t *)(uintptr_t)FLASH_STORE_CFG_ADDR;
     const flash_cog_blob_t *cb  = (const flash_cog_blob_t *)(uintptr_t)FLASH_STORE_COG_ADDR;
-    const bool v5_ok = validate_flash_blob(fb);
-    const bool v4_ok = (!v5_ok) && validate_flash_blob_v4(fb4);
-    const bool v3_ok = (!v5_ok) && (!v4_ok) && validate_flash_blob_v3(fb3);
-    const bool v2_ok = (!v5_ok) && (!v4_ok) && (!v3_ok) && validate_flash_blob_v2(fb2);
-    g_cached_info.valid      = v5_ok || v4_ok || v3_ok || v2_ok;
+    const bool v6_ok = validate_flash_blob(fb);
+    const bool v5_ok = (!v6_ok) && validate_flash_blob_v5(fb5);
+    const bool v4_ok = (!v6_ok) && (!v5_ok) && validate_flash_blob_v4(fb4);
+    const bool v3_ok = (!v6_ok) && (!v5_ok) && (!v4_ok) && validate_flash_blob_v3(fb3);
+    const bool v2_ok = (!v6_ok) && (!v5_ok) && (!v4_ok) && (!v3_ok) && validate_flash_blob_v2(fb2);
+    g_cached_info.valid      = v6_ok || v5_ok || v4_ok || v3_ok || v2_ok;
     g_cached_info.cog_valid  = validate_cog_blob(cb);
     g_cached_info.magic      = fb->magic;
     g_cached_info.proto_ver  = fb->proto_ver;
     g_cached_info.hw_rev     = fb->hw_rev;
-    g_cached_info.save_count = v5_ok ? fb->save_count
+    g_cached_info.save_count = v6_ok ? fb->save_count
+                             : (v5_ok ? fb5->save_count
                              : (v4_ok ? fb4->save_count
                              : (v3_ok ? fb3->save_count
-                             : (v2_ok ? fb2->save_count : 0U)));
+                             : (v2_ok ? fb2->save_count : 0U))));
 }
 
 void flash_store_get_info(flash_store_info_t *out)

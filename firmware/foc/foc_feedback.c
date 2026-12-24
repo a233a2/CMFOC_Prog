@@ -12,6 +12,7 @@
 #include "foc_axis.h"
 #include "foc_flux_obs.h"
 #include "foc_math.h"
+#include "foc_sixstep.h"
 #include "foc_smo.h"
 #include "user_fb_register.h"
 
@@ -181,6 +182,80 @@ static int fb_flux_fmt_status(uint8_t axis_idx, const axis_telem_t *t, char *buf
                     (long)t->smo_err_mrad);
 }
 
+/* ---- Built-in High-Speed Sensorless Six-Step Adapter (ID = 5) ----------- */
+static void fb_sixstep_sync(uint8_t axis_idx, const foc_config_t *cfg)
+{
+    if ((axis_idx < CMFOC_AXIS_COUNT) && (g_fb_axes[axis_idx] != NULL)) {
+        foc_sixstep_sync_model(&g_fb_axes[axis_idx]->sixstep, cfg);
+    }
+}
+
+static void fb_sixstep_reset(uint8_t axis_idx, const foc_config_t *cfg, float initial_target_rpm)
+{
+    if ((axis_idx < CMFOC_AXIS_COUNT) && (g_fb_axes[axis_idx] != NULL)) {
+        foc_sixstep_reset(&g_fb_axes[axis_idx]->sixstep, cfg, initial_target_rpm);
+    }
+}
+
+static axis_fault_t fb_sixstep_step(uint8_t axis_idx, const foc_fb_step_in_t *in, foc_fb_step_out_t *out)
+{
+    foc_sixstep_t *s = &g_fb_axes[axis_idx]->sixstep;
+    const axis_fault_t flt = foc_sixstep_step_20k(
+        s, in->cfg, in->cmd, in->ia, in->ib, in->vbus, in->iq_outer_cmd, in->iq_lim,
+        &out->theta_e, &out->omega_e, &out->id_ref, &out->iq_ref,
+        &out->vd_inj, &out->vq_inj, &out->flags);
+    out->theta_est = s->theta_est;
+    out->stage     = s->stage;
+    return flt;
+}
+
+static void fb_sixstep_record_v(uint8_t axis_idx, float va_actual, float vb_actual)
+{
+    foc_sixstep_record_voltage_20k(&g_fb_axes[axis_idx]->sixstep, va_actual, vb_actual);
+}
+
+static void fb_sixstep_snap(uint8_t axis_idx, const foc_config_t *cfg, foc_fb_outer_snap_t *snap)
+{
+    const foc_sixstep_t *s = &g_fb_axes[axis_idx]->sixstep;
+    const float spd_sc     = foc_clipf(cfg->ss_spd_scale, 0.05f, 2.00f);
+    snap->omega_m_filt  = s->omega_m_filt;
+    snap->theta_est     = s->theta_est;
+    snap->elec_turns    = s->elec_turns;
+    snap->stage         = s->stage;
+    snap->dir           = s->dir;
+    snap->handoff_rpm   = cfg->ss_handoff_rpm;
+    snap->i_start_a     = cfg->ss_i_start_a;
+    snap->min_rpm       = fmaxf(0.45f * cfg->ss_handoff_rpm, 40.0f);
+    snap->spd_kp_scale  = spd_sc;
+    snap->spd_ki_scale  = 0.50f * spd_sc;
+    snap->diag_emf_mv   = foc_round_i32(fabsf(s->pll_omega * s->lambda_est) * 1000.0f);
+    snap->diag_flux_uwb = foc_round_i32(s->flux_mag * 1.0e6f);
+}
+
+static void fb_sixstep_reversal(uint8_t axis_idx, const foc_config_t *cfg, int8_t new_dir)
+{
+    foc_sixstep_request_reversal(&g_fb_axes[axis_idx]->sixstep, cfg, new_dir);
+}
+
+static int fb_sixstep_fmt_status(uint8_t axis_idx, const axis_telem_t *t, char *buf, size_t sz)
+{
+    if ((axis_idx >= CMFOC_AXIS_COUNT) || (g_fb_axes[axis_idx] == NULL)) { return 0; }
+    const foc_sixstep_t *s  = &g_fb_axes[axis_idx]->sixstep;
+    const int32_t trim_d10  = foc_round_i32(s->timing_trim_rad * FOC_RAD_TO_DEG * 10.0f);
+    const long    trim_abs  = labs((long)trim_d10);
+    const char   *trim_sign = (trim_d10 < 0) ? "-" : "";
+    return snprintf(buf, sz, " ss(st=%s,sec=%u,mod=%u,trim=%s%ld.%lddeg,lam=%ld.%02ldmWb,err=%ldmrad)",
+                    foc_fb_stage_name(t->smo_stage),
+                    (unsigned)s->sector,
+                    (unsigned)s->mod_mode,
+                    trim_sign,
+                    trim_abs / 10L,
+                    trim_abs % 10L,
+                    (long)(t->flux_lam_uwb / 1000),
+                    (long)labs((long)((t->flux_lam_uwb % 1000) / 10)),
+                    (long)t->smo_err_mrad);
+}
+
 /* Built-in descriptors (Flash const) */
 static const foc_fb_ops_t g_builtin_as5600 = {
     .id              = (uint8_t)SENSOR_AS5600_I2C,
@@ -251,6 +326,23 @@ static const foc_fb_ops_t g_builtin_flux = {
     .format_status      = fb_flux_fmt_status
 };
 
+static const foc_fb_ops_t g_builtin_sixstep = {
+    .id                 = (uint8_t)SENSOR_SENSORLESS_SIXSTEP,
+    .name               = "SIXSTEP",
+    .aliases            = { "BLDC6", "HS6", NULL },
+    .kind               = FOC_FB_KIND_SENSORLESS,
+    .caps               = FOC_FB_CAP_LOW_R_IF_DAMP | FOC_FB_CAP_REGEN_BRAKE,
+    .param_names        = { NULL },
+    .is_hw_supported    = NULL,
+    .sync_model         = fb_sixstep_sync,
+    .reset              = fb_sixstep_reset,
+    .step_20k           = fb_sixstep_step,
+    .record_voltage_20k = fb_sixstep_record_v,
+    .snapshot_2k        = fb_sixstep_snap,
+    .request_reversal   = fb_sixstep_reversal,
+    .format_status      = fb_sixstep_fmt_status
+};
+
 /* ==========================================================================
  * Registry Core
  * ========================================================================== */
@@ -276,8 +368,9 @@ void foc_fb_registry_init(void)
     g_fb_table[SENSOR_AS5600_I2C]      = &g_builtin_as5600;
     g_fb_table[SENSOR_SPI_MAG]         = &g_builtin_spi;
     g_fb_table[SENSOR_ABZ_ENC]         = &g_builtin_abz;
-    g_fb_table[SENSOR_SENSORLESS_SMO]  = &g_builtin_smo;
-    g_fb_table[SENSOR_SENSORLESS_FLUX] = &g_builtin_flux;
+    g_fb_table[SENSOR_SENSORLESS_SMO]     = &g_builtin_smo;
+    g_fb_table[SENSOR_SENSORLESS_FLUX]    = &g_builtin_flux;
+    g_fb_table[SENSOR_SENSORLESS_SIXSTEP] = &g_builtin_sixstep;
     g_fb_inited = true;
 
     /* Register user-developed feedback sources from firmware/user_algos/ */
@@ -450,7 +543,9 @@ bool sensor_type_is_sensorless(uint8_t s)
     if (e != NULL) {
         return (e->kind == FOC_FB_KIND_SENSORLESS);
     }
-    return (s == (uint8_t)SENSOR_SENSORLESS_SMO) || (s == (uint8_t)SENSOR_SENSORLESS_FLUX);
+    return (s == (uint8_t)SENSOR_SENSORLESS_SMO) ||
+           (s == (uint8_t)SENSOR_SENSORLESS_FLUX) ||
+           (s == (uint8_t)SENSOR_SENSORLESS_SIXSTEP);
 }
 
 bool sensor_type_supports_pos_mit(uint8_t s)

@@ -6,6 +6,7 @@
 
 #include "foc_flux_obs.h"
 #include "foc_motor_id.h"
+#include "foc_sixstep.h"
 #include "foc_smo.h"
 #include "foc_types.h"
 
@@ -46,9 +47,10 @@ typedef struct foc_axis_s {
     foc_fric_cal_t  fric_cal;
     foc_dt_cal_t    dt_cal;
 
-    /* Phase 4/5 per-axis Sensorless Observers (SMO & VESC Nonlinear Flux) */
+    /* Phase 4/5/6 per-axis Built-in Sensorless Observers (SMO, Flux, Six-Step) */
     foc_smo_t       smo;
     foc_flux_obs_t  flux_obs;
+    foc_sixstep_t   sixstep;
     uint8_t         fb_blend_seeded;
 
     /* Phase 5 automated motor parameter identification state */

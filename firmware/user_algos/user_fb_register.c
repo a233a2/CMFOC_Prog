@@ -1,6 +1,5 @@
 #include "user_fb_register.h"
 
-#include "fb_sixstep.h"
 #include "foc_feedback.h"
 
 /* ==========================================================================
@@ -36,9 +35,6 @@ void user_fb_register_all(void)
     (void)foc_fb_register(&g_fb_template_sensorless_ops);
     (void)foc_fb_register(&g_fb_template_encoder_ops);
 #endif
-
-    /* Built-in high-speed sensorless six-step commutation plugin (ID = 5) */
-    (void)foc_fb_register(&g_fb_sixstep_ops);
 
     /* Add your custom feedback source registration calls below:
      *   (void)foc_fb_register(&g_fb_my_algo_ops);

@@ -265,18 +265,28 @@ class TestProtocols(unittest.TestCase):
 
     def test_v160_user_feedback_plugin_protocol(self) -> None:
         self.assertEqual(FAULT_NAMES[15], "FB_LOCK")
-        self.assertEqual(SENSOR_NAMES[5], "USER_SL")
-        self.assertEqual(SENSOR_NAMES[6], "USER_ENC")
+        self.assertEqual(SENSOR_NAMES[5], "SIXSTEP")
+        self.assertEqual(SENSOR_NAMES[6], "USER_SL")
+        self.assertEqual(SENSOR_NAMES[7], "USER_ENC")
+
+        # Built-in SIXSTEP on M1 (flags[5:4]=3 + board_flags bit12=0x1000) & M2 (0x2000)
+        ax1 = (4, 0, 3, 0x07 | (3 << 4), 1024, 320, 0, 350, 350, 0, 2900, 420, 4500, 4500, 0, 0, 86, 110)
+        ax2 = (4, 0, 3, 0x07 | (3 << 4), 2048, 220, 0, 120, 120, 0, 900, 180, 600, 600, 9000, 9000, 74, 210)
+        payload_ss = TELEM_STRUCT.pack(200, 29000, 24000, 250, 255, 0x0F | 0x1000 | 0x2000, *ax1, *ax2)
+        pkt_ss = unpack_telem_payload(payload_ss, 2.9)
+        self.assertEqual(pkt_ss.axes[0].sensor_type, 5)
+        self.assertTrue(pkt_ss.axes[0].is_sensorless)
+        self.assertEqual(pkt_ss.axes[1].sensor_type, 5)
+        self.assertTrue(pkt_ss.axes[1].is_sensorless)
 
         # M1=USER_SL (flags[5:4]=3 + board_flags bit10=0x0400),
         # M2=USER_ENC (flags[5:4]=0 + board_flags bit11=0x0800)
-        ax1 = (4, 0, 3, 0x07 | (3 << 4), 1024, 320, 0, 350, 350, 0, 2900, 420, 4500, 4500, 0, 0, 86, 110)
-        ax2 = (4, 0, 4, 0x07 | (0 << 4), 2048, 220, 0, 120, 120, 0, 900, 180, 600, 600, 9000, 9000, 74, 210)
-        payload = TELEM_STRUCT.pack(201, 30000, 24000, 250, 255, 0x0F | 0x0400 | 0x0800, *ax1, *ax2)
+        ax2_enc = (4, 0, 4, 0x07 | (0 << 4), 2048, 220, 0, 120, 120, 0, 900, 180, 600, 600, 9000, 9000, 74, 210)
+        payload = TELEM_STRUCT.pack(201, 30000, 24000, 250, 255, 0x0F | 0x0400 | 0x0800, *ax1, *ax2_enc)
         pkt = unpack_telem_payload(payload, 3.0)
-        self.assertEqual(pkt.axes[0].sensor_type, 5)
+        self.assertEqual(pkt.axes[0].sensor_type, 6)
         self.assertTrue(pkt.axes[0].is_sensorless)
-        self.assertEqual(pkt.axes[1].sensor_type, 6)
+        self.assertEqual(pkt.axes[1].sensor_type, 7)
         self.assertFalse(pkt.axes[1].is_sensorless)
 
 

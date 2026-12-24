@@ -59,6 +59,27 @@ static inline float foc_cosf(float angle)
     return foc_sine_reduced(FOC_HALF_PI - a);
 }
 
+/* Fast single-precision FPU atan2f over [-pi, pi] (max error < 0.0001 rad = 0.006 deg, ~25 cycles) */
+static inline float foc_atan2f(float y, float x)
+{
+    const float ax = fabsf(x);
+    const float ay = fabsf(y);
+    const float mx = (ax > ay) ? ax : ay;
+    if (mx < 1.0e-12f) { return 0.0f; }
+    const float mn = (ax > ay) ? ay : ax;
+    const float r  = mn / mx;
+    const float r2 = r * r;
+    float a = -0.0208351f;
+    a =  0.0851330f + r2 * a;
+    a = -0.1801410f + r2 * a;
+    a =  0.3302995f + r2 * a;
+    a =  0.9998660f - r2 * a;
+    a *= r;
+    if (ay > ax) { a = FOC_HALF_PI - a; }
+    if (x < 0.0f) { a = FOC_PI - a; }
+    return (y < 0.0f) ? -a : a;
+}
+
 static inline int32_t foc_round_i32(float x)
 {
     return (int32_t)(x + ((x >= 0.0f) ? 0.5f : -0.5f));

@@ -65,8 +65,9 @@ SENSOR_NAMES = {
     2: "ABZ",
     3: "SENSORLESS",
     4: "FLUX",
-    5: "USER_SL",
-    6: "USER_ENC",
+    5: "SIXSTEP",
+    6: "USER_SL",
+    7: "USER_ENC",
 }
 
 # Little-endian packed binary telemetry layout (96 bytes total)
@@ -109,6 +110,7 @@ class AxisTelemetry:
     isr_us: float
     theta_e_rad: float
     flux_obs: bool = False
+    sixstep_obs: bool = False
     user_fb: bool = False
 
     @property
@@ -131,14 +133,16 @@ class AxisTelemetry:
     def sensor_type(self) -> int:
         raw = (self.flags >> 4) & 0x03
         if self.user_fb:
-            return 5 if raw == 3 else 6
+            return 6 if raw == 3 else 7
+        if raw == 3 and self.sixstep_obs:
+            return 5
         if raw == 3 and self.flux_obs:
             return 4
         return raw
 
     @property
     def is_sensorless(self) -> bool:
-        return self.sensor_type in (3, 4, 5)
+        return self.sensor_type in (3, 4, 5, 6)
 
     @property
     def ff_enable(self) -> bool:
@@ -228,6 +232,7 @@ def unpack_telem_payload(payload: bytes, host_time: float) -> BoardTelemetry:
             isr_us=v[o + 16] * 0.1,
             theta_e_rad=v[o + 17] * 1e-3,
             flux_obs=bool(bflags & (0x0100 << idx)),
+            sixstep_obs=bool(bflags & (0x1000 << idx)),
             user_fb=bool(bflags & (0x0400 << idx)),
         ))
     return BoardTelemetry(

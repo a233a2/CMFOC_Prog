@@ -81,6 +81,16 @@ void foc_config_set_defaults(foc_config_t *cfg)
     cfg->flux_handoff_rpm  = FOC_DEF_FLUX_HANDOFF_RPM;
     cfg->flux_pll_bw_hz    = FOC_DEF_FLUX_PLL_BW_HZ;
     cfg->flux_gain_slow    = FOC_DEF_FLUX_GAIN_SLOW;
+
+    cfg->ss_gain           = FOC_DEF_SS_GAIN;
+    cfg->ss_i_start_a      = FOC_DEF_SS_ISTART_A;
+    cfg->ss_handoff_rpm    = FOC_DEF_SS_HANDOFF_RPM;
+    cfg->ss_adv_deg        = FOC_DEF_SS_ADV_DEG;
+    cfg->ss_pll_bw_hz      = FOC_DEF_SS_PLL_BW_HZ;
+    cfg->ss_spd_scale      = FOC_DEF_SS_SPD_SCALE;
+    cfg->ss_ramp_ms        = FOC_DEF_SS_RAMP_MS;
+    cfg->ss_mod_mode       = FOC_DEF_SS_MOD_MODE;
+    cfg->ss_reserved       = 0U;
 }
 
 void foc_axis_init(foc_axis_t *ax, uint8_t axis_idx)
@@ -352,7 +362,7 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
             const float ff_fr   = foc_fric_feedforward_a(cfg, ref_rpm);
             const float out_raw = p_term + trial_i + ff_fr;
             const float out_sat = foc_clipf(out_raw, iq_lo, iq_hi);
-            if ((out_raw == out_sat) || (spd_err * (out_sat - out_raw) < 0.0f)) {
+            if ((out_raw == out_sat) || (spd_err * (out_sat - out_raw) > 0.0f)) {
                 ax->spd_int = foc_clipf(trial_i, iq_lo, iq_hi);
             }
             ax->iq_cmd     = out_sat;
@@ -872,9 +882,15 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     }
 
     /* +0.5*Ts PWM update lead compensation (bypassed when plugin provides explicit commutation angle) */
-    const float theta_out = direct_volt ? theta_e : foc_wrap_pi(theta_e + (0.5f * BSP_PWM_DT_S) * omega_e);
-    const float s_out     = foc_sinf(theta_out);
-    const float c_out     = foc_cosf(theta_out);
+    float s_out, c_out;
+    if (direct_volt) {
+        s_out = s;
+        c_out = c;
+    } else {
+        const float theta_out = foc_wrap_pi(theta_e + (0.5f * BSP_PWM_DT_S) * omega_e);
+        s_out = foc_sinf(theta_out);
+        c_out = foc_cosf(theta_out);
+    }
     float va              = vd * c_out - vq * s_out;
     float vb              = vd * s_out + vq * c_out;
     if (hex_overmod) {
