@@ -390,10 +390,11 @@ PARAMS 1
 ```
 
 ### 6.3 CMFOC Studio Integration (Zero-Edit Auto-Discovery!)
-- When **CMFOC Studio** (`v1.6.0+`) connects to the board (or clicks **读取 RAM 参数**), it automatically queries `FBSOURCES` and appends all registered `id >= 5` custom feedback sources to the **Feedback Source dropdown** in `TuningTab`!
-- Binary telemetry (`96 B`, `PROTO_VER = 1.0`) remains 100% wire-compatible via `board_flags` bits `10..11` (`0x0400` M1 / `0x0800` M2):
-  - Custom sensorless sources decode as `USER_SL (5)` (`is_sensorless = True`, virtual rotor dial + automatic Calibration tab sensorless gating).
-  - Custom encoder sources decode as `USER_ENC (6)` (`is_sensorless = False`, full Calibration/POS/MIT support).
+- When **CMFOC Studio** (`v1.7.0+`) connects to the board (or clicks **读取 RAM 参数**), it automatically queries `FBSOURCES` and appends all registered `id >= 6` custom feedback sources to the **Feedback Source dropdown** in `TuningTab`!
+- Binary telemetry (`96 B`, `PROTO_VER = 1.0`) remains 100% wire-compatible via `board_flags` bits `10..13` (`0x0400`/`0x0800` for user plugins, `0x1000`/`0x2000` for built-in `SIXSTEP`):
+  - Built-in high-speed six-step decodes as `SIXSTEP (5)` (`is_sensorless = True`, dedicated Studio Card 8).
+  - Custom sensorless sources decode as `USER_SL (6)` (`is_sensorless = True`, virtual rotor dial + automatic Calibration tab sensorless gating).
+  - Custom encoder sources decode as `USER_ENC (7)` (`is_sensorless = False`, full Calibration/POS/MIT support).
 - You can use CMFOC Studio's **60 FPS Oscilloscope**, **CSV Recorder**, **20 kHz Step Response Analyzer**, and **Interactive CLI Console** (`FBPARAM ...`) with your custom algorithm immediately with zero Python changes!
 
 ---
@@ -403,8 +404,8 @@ PARAMS 1
 | Symptom | Root Cause | Fix |
 | --- | --- | --- |
 | `foc_fb_register()` returns `-2` / `-3` | Missing required callback (`step_20k`+`snapshot_2k` for `SENSORLESS`; `read_enc_2k` for `ENCODER`) | Populate all required function pointers in `foc_fb_ops_t` |
-| `foc_fb_register()` returns `-5` | Duplicate `name` or `aliases` colliding with built-in (`AS5600`/`SPI`/`ABZ`/`SENSORLESS`/`SMO`/`FLUX`/`NFO`/`ORTEGA`) or another plugin | Pick a unique uppercase `name` and `aliases` |
-| `foc_fb_register()` returns `-6` | Slot ID `< 5`, `>= 16`, already occupied, or table full (max 11 user plugins) | Use `.id = FOC_FB_ID_AUTO` |
+| `foc_fb_register()` returns `-5` | Duplicate `name` or `aliases` colliding with built-in (`AS5600`/`SPI`/`ABZ`/`SENSORLESS`/`SMO`/`FLUX`/`NFO`/`ORTEGA`/`SIXSTEP`/`BLDC6`/`HS6`) or another plugin | Pick a unique uppercase `name` and `aliases` |
+| `foc_fb_register()` returns `-6` | Slot ID `< 6`, `>= 16`, already occupied, or table full (max 10 user plugins) | Use `.id = FOC_FB_ID_AUTO` |
 | `FAULT_TIMING` right after `START` | `double` arithmetic or slow trig/exp inside `step_20k()`, OR heavy work inside `snapshot_2k()` | Replace all `double` with `float`/`f`-suffix; move `expf`/matrix math to `sync_model()` |
 | Constant electrical angle offset scaling with speed | Forgot `record_voltage_20k()` ZOH averaging, or wrong sign in Clarke/Park | Match Section 3.2 conventions; inspect `foc_flux_obs.c` lines 79–130 for 2-tick ZOH voltage averaging |
 | Wrong speed / oscillation after `PWMCFG 25000` | Hardcoded `50e-6f` or `20000.0f` instead of `BSP_PWM_DT_S` / `BSP_PWM_HZ` | Always use `BSP_PWM_DT_S` and refresh discrete constants in `sync_model()` |

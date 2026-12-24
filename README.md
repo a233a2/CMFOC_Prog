@@ -1,10 +1,10 @@
 # CMFOC_Prog1.0 — CMFOC3 Official Dual-Axis FOC Firmware & Python Studio
 
 [![Official Product Page](https://img.shields.io/badge/Official%20Page-a233a2.github.io%2FCMFOC-38BDF8?style=for-the-badge&logo=githubpages&logoColor=white)](https://a233a2.github.io/CMFOC/)
-[![Release v1.6.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.6.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.6.0)
+[![Release v1.7.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.7.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.7.0)
 
 > **Official Showcase Page:** [**https://a233a2.github.io/CMFOC/**](https://a233a2.github.io/CMFOC/) (Source repo: [`a233a2/CMFOC`](https://github.com/a233a2/CMFOC))  
-> **Latest Release:** `CMFOC_Prog v1.6.0` (Unified Protocol `v1.0`)  
+> **Latest Release:** `CMFOC_Prog v1.7.0` (Unified Protocol `v1.0`)  
 > **Hardware Targets:** `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, live verified) & `CMFOC 3.1` (`GD32F527RMT7`, dual 32-bit hardware ABZ + SPI0 + I2C + CAN)  
 > **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` / `SPI0` / `ABZ`)**, **Built-in Sensorless (`SMO + PLL` / `VESC Ortega Flux Observer + PLL` / `High-Speed Six-Step Commutation`)**, and **User-Registered Custom Algorithms** (HFI, EKF, MRAS, Hall, BiSS-C, etc. via `firmware/user_algos/`) — see [**`README_FEEDBACK_PLUGIN.md`**](README_FEEDBACK_PLUGIN.md)!
 
