@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 
 APP_NAME = "CMFOC Firmware Flasher"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import time
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
@@ -119,7 +120,7 @@ class FlashWorker(QThread):
     """Unified background worker: optional GitHub download + SHA256 verify + OpenOCD DAPLink flash."""
 
     logSignal = Signal(str, str)
-    progressSignal = Signal(int, str, str)  # pct, stage, sub
+    progressSignal = Signal(float, str, str)  # pct (0..100), stage, detail
     doneSignal = Signal(object)  # FlashResult
 
     def __init__(
@@ -147,24 +148,26 @@ class FlashWorker(QThread):
     def run(self) -> None:
         try:
             target_file = self.local_path
+            downloaded_online = False
             if self.release and self.asset:
                 is_cached = self.asset.is_cached
                 if is_cached:
                     self.logSignal.emit("info", f"命中本地离线缓存：{self.asset.name}")
-                    self.progressSignal.emit(15, "读取本地缓存", self.asset.name)
+                    self.progressSignal.emit(3.0, "读取本地缓存", self.asset.name)
                 else:
+                    downloaded_online = True
                     self.logSignal.emit("info", f"正在从 GitHub 下载 {self.release.tag_name} / {self.asset.name} ...")
-                    self.progressSignal.emit(4, "正在下载固件", self.asset.name)
+                    self.progressSignal.emit(2.0, "正在下载固件", self.asset.name)
 
                 client = GitHubFirmwareClient(token=self.token, proxy_prefix=self.settings.github_proxy)
 
                 def _dl_cb(done_b: int, total_b: int) -> None:
-                    if total_b > 0:
-                        pct = int(4 + (done_b / total_b) * 24)
+                    if downloaded_online and total_b > 0:
+                        pct = 2.0 + (done_b / total_b) * 16.0  # 2% -> 18%
                         self.progressSignal.emit(
                             pct,
                             "正在下载固件",
-                            f"{done_b / 1024:.0f} / {total_b / 1024:.0f} KB",
+                            f"{done_b / 1024:.0f}/{total_b / 1024:.0f} KB",
                         )
 
                 target_file, sha, verified = client.download_firmware(
@@ -176,7 +179,8 @@ class FlashWorker(QThread):
                     self.logSignal.emit("ok", f"SHA256 校验通过 ({sha[:16]}...)")
                 else:
                     self.logSignal.emit("info", f"镜像 SHA256: {sha[:16]}...")
-                self.progressSignal.emit(30, "镜像就绪 · 准备烧录", target_file.name)
+                if downloaded_online:
+                    self.progressSignal.emit(18.0, "下载完成 · 准备烧录", target_file.name)
 
             if not target_file or not target_file.is_file():
                 self.doneSignal.emit(FlashResult(False, "未指定有效的固件文件。"))
@@ -190,10 +194,10 @@ class FlashWorker(QThread):
                 reset_mode=self.settings.reset_mode,
             )
 
-            def _ocd_progress(pct: int, stage: str) -> None:
-                # Map OpenOCD 12..100 into 32..100 if online, or direct if local
-                mapped = int(30 + pct * 0.70) if (self.release and self.asset) else pct
-                self.progressSignal.emit(mapped, stage, target_file.name)
+            def _ocd_progress(pct: float, stage: str, detail: str) -> None:
+                # Only compress OpenOCD range when we actually spent time downloading
+                mapped = (18.0 + pct * 0.82) if downloaded_online else pct
+                self.progressSignal.emit(mapped, stage, detail or target_file.name)
 
             res = self._flasher.flash(
                 firmware_path=target_file,
@@ -317,6 +321,23 @@ class MainWindow(QMainWindow):
         # Gauge
         self.gauge = CircularGauge()
         right_lay.addWidget(self.gauge)
+
+        # Live numeric telemetry strip (bytes, speed, ETA, elapsed)
+        self.flash_telemetry_lbl = QLabel("待机中 · 等待 DAPLink 烧录指令")
+        self.flash_telemetry_lbl.setAlignment(Qt.AlignCenter)
+        self.flash_telemetry_lbl.setStyleSheet(
+            "color: #7dd3fc; font-family: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace; "
+            "font-size: 11.5px; background: rgba(7, 17, 33, 0.72); "
+            "border: 1px solid rgba(56, 189, 248, 0.16); border-radius: 8px; padding: 5px 10px;"
+        )
+        right_lay.addWidget(self.flash_telemetry_lbl)
+
+        self._flash_started_at: Optional[float] = None
+        self._last_flash_stage = ""
+        self._last_flash_detail = ""
+        self._flash_clock = QTimer(self)
+        self._flash_clock.setInterval(200)
+        self._flash_clock.timeout.connect(self._tick_flash_telemetry)
 
         # Selected firmware summary strip
         summary_box = QFrame()
@@ -906,7 +927,14 @@ class MainWindow(QMainWindow):
         asset: Optional[FirmwareAsset] = None,
     ) -> None:
         token, _ = resolve_effective_token(self.settings)
-        self.gauge.set_progress(3, "初始化烧录任务", asset.name if asset else (local_path.name if local_path else ""), "active")
+        fw_name = asset.name if asset else (local_path.name if local_path else "")
+        self._flash_started_at = time.monotonic()
+        self._last_flash_stage = "初始化烧录任务"
+        self._last_flash_detail = fw_name
+        self.gauge.set_progress(2.0, self._last_flash_stage, fw_name, "active")
+        self._tick_flash_telemetry()
+        self._flash_clock.start()
+
         self._flash_worker = FlashWorker(
             settings=self.settings,
             local_path=local_path,
@@ -921,10 +949,24 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         self._flash_worker.start()
 
-    def _on_flash_progress(self, pct: int, stage: str, sub: str) -> None:
-        self.gauge.set_progress(pct, stage, sub, "active")
+    def _on_flash_progress(self, pct: float, stage: str, sub: str) -> None:
+        self._last_flash_stage = stage
+        self._last_flash_detail = sub
+        # Keep short telemetry inside the circle, full detail in the telemetry bar below
+        circle_sub = sub.split("·")[0].strip() if "·" in sub else sub
+        self.gauge.set_progress(pct, stage, circle_sub, "active")
+        self._tick_flash_telemetry()
+
+    def _tick_flash_telemetry(self) -> None:
+        if self._flash_started_at is None:
+            return
+        elapsed = time.monotonic() - self._flash_started_at
+        detail = f" · {self._last_flash_detail}" if self._last_flash_detail else ""
+        self.flash_telemetry_lbl.setText(f"{self._last_flash_stage}{detail} · {elapsed:.1f}s")
 
     def _on_flash_done(self, res: FlashResult) -> None:
+        self._flash_clock.stop()
+        self._flash_started_at = None
         self._flash_worker = None
         self._set_busy(False)
         self._refresh_cached_list()
@@ -935,11 +977,13 @@ class MainWindow(QMainWindow):
                 self.release_list.setCurrentRow(row)
 
         if res.success:
-            self.gauge.set_progress(100, "烧录并校验成功", f"耗时 {res.elapsed_sec:.1f}s · 固件已运行", "success")
+            self.gauge.set_progress(100.0, "烧录并校验成功", f"耗时 {res.elapsed_sec:.1f}s", "success")
+            self.flash_telemetry_lbl.setText(f"✓ {res.message}")
             self.header.set_dap_status("connected", "DAPLink 已连接 · 烧录完成")
             self._log("ok", f"★ {res.message}")
         else:
-            self.gauge.set_progress(100, "烧录失败", "请查看下方终端日志", "error")
+            self.gauge.set_progress(100.0, "烧录失败", "请查看下方终端日志", "error")
+            self.flash_telemetry_lbl.setText(f"✕ {res.message}")
             self._log("err", f"✕ {res.message}")
 
     def _on_cancel_clicked(self) -> None:

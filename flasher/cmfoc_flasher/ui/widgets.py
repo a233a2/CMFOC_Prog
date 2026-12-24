@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
     QFont,
+    QFontMetrics,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -327,6 +328,7 @@ class CircularGauge(QWidget):
         self.setMaximumHeight(220)
         self._target_val = 0.0
         self._display_val = 0.0
+        self._pulse_phase = 0.0
         self._state = "idle"  # idle | active | success | error
         self._stage_text = "准备就绪"
         self._sub_text = "选择固件并点击烧录"
@@ -356,12 +358,18 @@ class CircularGauge(QWidget):
         self.update()
 
     def _animate(self) -> None:
+        need_repaint = False
         diff = self._target_val - self._display_val
-        if abs(diff) > 0.25:
-            self._display_val += diff * 0.22
-            self.update()
+        if abs(diff) > 0.15:
+            self._display_val += diff * 0.24
+            need_repaint = True
         elif self._display_val != self._target_val:
             self._display_val = self._target_val
+            need_repaint = True
+        if self._state == "active":
+            self._pulse_phase = (self._pulse_phase + 0.12) % (2.0 * math.pi)
+            need_repaint = True
+        if need_repaint:
             self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -401,13 +409,30 @@ class CircularGauge(QWidget):
         p.drawArc(rect.adjusted(6, 6, -6, -6), 0, 360 * 16)
 
         # Active progress arc
+        arc_rect = rect.adjusted(6, 6, -6, -6)
         if self._display_val > 0.5:
             span = -int((self._display_val / 100.0) * 360 * 16)
             arc_pen = QPen(ring_color, 9.5, Qt.SolidLine, Qt.RoundCap)
             p.setPen(arc_pen)
-            p.drawArc(rect.adjusted(6, 6, -6, -6), 90 * 16, span)
+            p.drawArc(arc_rect, 90 * 16, span)
 
-        # Center percentage / icon text
+            # Subtle pulsing glow tip at arc head while active
+            if self._state == "active":
+                angle_rad = math.radians(90.0 - (self._display_val / 100.0) * 360.0)
+                r_mid = arc_rect.width() / 2.0
+                tip_x = cx + r_mid * math.cos(angle_rad)
+                tip_y = cy - r_mid * math.sin(angle_rad)
+                pulse_r = 7.0 + 2.5 * math.sin(self._pulse_phase)
+                tip_glow = QRadialGradient(QPointF(tip_x, tip_y), pulse_r * 1.9)
+                tip_glow.setColorAt(0.0, QColor(255, 255, 255, 220))
+                tip_glow.setColorAt(0.45, QColor(ring_color.red(), ring_color.green(), ring_color.blue(), 170))
+                tip_glow.setColorAt(1.0, QColor(ring_color.red(), ring_color.green(), ring_color.blue(), 0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(tip_glow)
+                p.drawEllipse(QPointF(tip_x, tip_y), pulse_r * 1.9, pulse_r * 1.9)
+
+        # Center percentage / icon text (elided cleanly within inner disc)
+        inner_text_w = max(100, int(size * 0.72))
         p.setPen(QColor("#f8fafc"))
         if self._state == "success":
             main_txt = "100%"
@@ -422,17 +447,19 @@ class CircularGauge(QWidget):
 
         f_big = QFont("Segoe UI", 22 if main_txt not in ("READY", "FAIL") else 18, QFont.Bold)
         p.setFont(f_big)
-        p.drawText(QRectF(cx - 72, cy - 30, 144, 36), Qt.AlignCenter, main_txt)
+        p.drawText(QRectF(cx - inner_text_w / 2.0, cy - 32, inner_text_w, 36), Qt.AlignCenter, main_txt)
 
         f_stage = QFont("Microsoft YaHei UI", 9, QFont.DemiBold)
         p.setFont(f_stage)
         p.setPen(QColor("#cbd5e1"))
-        p.drawText(QRectF(cx - 80, cy + 8, 160, 22), Qt.AlignCenter, self._stage_text[:18])
+        stage_elided = QFontMetrics(f_stage).elidedText(self._stage_text, Qt.ElideRight, inner_text_w)
+        p.drawText(QRectF(cx - inner_text_w / 2.0, cy + 7, inner_text_w, 22), Qt.AlignCenter, stage_elided)
 
-        f_sub = QFont("Microsoft YaHei UI", 8)
+        f_sub = QFont("JetBrains Mono", 8)
         p.setFont(f_sub)
-        p.setPen(QColor("#7c93b0"))
-        p.drawText(QRectF(cx - 82, cy + 28, 164, 20), Qt.AlignCenter, self._sub_text[:22])
+        p.setPen(QColor("#7dd3fc" if self._state == "active" else "#7c93b0"))
+        sub_elided = QFontMetrics(f_sub).elidedText(self._sub_text, Qt.ElideMiddle, inner_text_w - 8)
+        p.drawText(QRectF(cx - (inner_text_w - 8) / 2.0, cy + 28, inner_text_w - 8, 20), Qt.AlignCenter, sub_elided)
 
 
 class DropZoneWidget(QFrame):

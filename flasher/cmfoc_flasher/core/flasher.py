@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -34,7 +36,164 @@ class FlashResult:
 
 
 LogCallback = Callable[[str, str], None]  # (level: "info"|"ok"|"warn"|"err"|"raw", text)
-ProgressCallback = Callable[[int, str], None]  # (percent 0..100, stage_label)
+ProgressCallback = Callable[[float, str, str], None]  # (percent 0..100, stage_label, detail_text)
+
+
+def estimate_firmware_flash_bytes(fw_path: Path) -> int:
+    """Estimate actual Flash payload bytes for .hex / .bin / .elf images."""
+    ext = fw_path.suffix.lower()
+    try:
+        if ext == ".bin":
+            return fw_path.stat().st_size
+        if ext == ".hex":
+            total = 0
+            with fw_path.open("r", encoding="ascii", errors="ignore") as f:
+                for line in f:
+                    if len(line) >= 11 and line[0] == ":" and line[7:9] == "00":
+                        total += int(line[1:3], 16)
+            return total
+    except Exception:
+        pass
+    return 0
+
+
+class _GD32FlashProgressParser:
+    """Parses OpenOCD GD32F527RM erase/block-write/verify lines into smooth real-time progress."""
+
+    _RE_ERASE_RANGE = re.compile(r"sector erase\s*\(\s*(\d+)\s+to\s+(\d+)\s*\)", re.IGNORECASE)
+    _RE_ERASE_SEC = re.compile(r"sector erase\s+(\d+)\b", re.IGNORECASE)
+    _RE_WORDS_TOTAL = re.compile(r"words to be pro?grammed\s*=\s*0x([0-9a-fA-F]+)", re.IGNORECASE)
+    _RE_BLOCK_COUNT = re.compile(r"Flash block write\s*\.\.\.\s*count\s*=\s*0x([0-9a-fA-F]+)", re.IGNORECASE)
+    _RE_WROTE_SUMMARY = re.compile(
+        r"wrote\s+(\d+)\s+bytes\s+from\s+file\s+.+?\s+in\s+([0-9.]+)s\s*\(([^)]+)\)",
+        re.IGNORECASE,
+    )
+
+    def __init__(self, image_bytes: int, progress_cb: Optional[ProgressCallback]):
+        import time
+
+        self._time = time
+        self._cb = progress_cb
+        self._image_words = (image_bytes + 3) // 4 if image_bytes > 0 else 0
+        self._total_words = self._image_words
+        self._section_base_words = 0
+        self._erase_first: Optional[int] = None
+        self._erase_last: Optional[int] = None
+        self._write_t0: Optional[float] = None
+        self._last_pct = 0.0
+        self._last_count: Optional[int] = None
+
+    def _emit(self, pct: float, stage: str, detail: str = "") -> None:
+        if not self._cb:
+            return
+        pct = max(self._last_pct, min(99.5, float(pct)))
+        self._last_pct = pct
+        self._cb(pct, stage, detail)
+
+    def feed(self, line: str) -> None:
+        if not self._cb:
+            return
+        low = line.lower()
+
+        if "cmsis-dap: interface ready" in low:
+            self._emit(10.0, "DAPLink 已就绪", "正在探测 SWD 目标芯片...")
+            return
+
+        if "swd dpidr" in low or "cortex-m" in low:
+            self._emit(14.0, "已识别 GD32F527RM", "准备连接并擦写 Flash...")
+            return
+
+        if "programming started" in low or "auto erase enabled" in low:
+            self._emit(16.0, "开始编程 Flash", "准备擦除目标扇区...")
+            return
+
+        m_range = self._RE_ERASE_RANGE.search(line)
+        if m_range:
+            self._erase_first = int(m_range.group(1))
+            self._erase_last = int(m_range.group(2))
+            total_sec = max(1, self._erase_last - self._erase_first + 1)
+            self._emit(18.0, "正在擦除 Flash", f"扇区 {self._erase_first}→{self._erase_last} (共 {total_sec} 个)")
+            return
+
+        if "flash erase" in low:
+            if "finished" in low:
+                self._emit(28.0, "擦除完成 · 开始写入", "准备块写入 Flash...")
+                return
+            m_sec = self._RE_ERASE_SEC.search(line)
+            if m_sec and self._erase_first is not None and self._erase_last is not None:
+                sec = int(m_sec.group(1))
+                total_sec = max(1, self._erase_last - self._erase_first + 1)
+                done_sec = max(1, min(total_sec, sec - self._erase_first + 1))
+                pct = 18.0 + (done_sec / total_sec) * 10.0
+                self._emit(pct, "正在擦除 Flash", f"扇区 {done_sec}/{total_sec}")
+                return
+
+        m_tot = self._RE_WORDS_TOTAL.search(line)
+        if m_tot:
+            words = int(m_tot.group(1), 16)
+            if words > 0:
+                self._total_words = max(self._image_words, words)
+                if self._write_t0 is None:
+                    self._write_t0 = self._time.monotonic()
+                total_kb = (self._total_words * 4) / 1024.0
+                self._emit(28.5, "正在写入 Flash", f"0.0 / {total_kb:.1f} KB")
+            return
+
+        m_cnt = self._RE_BLOCK_COUNT.search(line)
+        if m_cnt:
+            rem_words = int(m_cnt.group(1), 16)
+            now = self._time.monotonic()
+            if self._write_t0 is None:
+                self._write_t0 = now
+            # Handle rare multi-segment writes if count jumps upward
+            if self._last_count is not None and rem_words > self._last_count + 256:
+                self._section_base_words = max(self._section_base_words, self._total_words - self._last_count)
+                self._total_words = max(self._total_words, self._section_base_words + rem_words)
+            if self._total_words < rem_words:
+                self._total_words = rem_words
+            self._last_count = rem_words
+
+            if self._total_words > 0:
+                written_words = max(0, min(self._total_words, self._total_words - rem_words))
+                ratio = written_words / self._total_words
+                pct = 28.0 + ratio * 60.0  # Smooth 28% -> 88%
+                written_kb = (written_words * 4) / 1024.0
+                total_kb = (self._total_words * 4) / 1024.0
+                dt = max(0.15, now - self._write_t0)
+                kbps = written_kb / dt
+                if kbps > 0.5 and written_words > 0:
+                    rem_sec = max(0.0, (total_kb - written_kb) / kbps)
+                    eta = f" · 约 {rem_sec:.0f}s" if rem_sec >= 1.0 else ""
+                    detail = f"{written_kb:.1f}/{total_kb:.1f} KB · {kbps:.1f} KB/s{eta}"
+                else:
+                    detail = f"{written_kb:.1f}/{total_kb:.1f} KB"
+                self._emit(pct, "正在写入 Flash", detail)
+            return
+
+        if "flash block write ... completed" in low or "flash write finished" in low:
+            total_kb = (self._total_words * 4) / 1024.0 if self._total_words > 0 else 0.0
+            detail = f"{total_kb:.1f}/{total_kb:.1f} KB" if total_kb > 0 else "写入完成"
+            self._emit(88.5, "写入完成 · 准备校验", detail)
+            return
+
+        m_wrote = self._RE_WROTE_SUMMARY.search(line)
+        if m_wrote:
+            wrote_kb = int(m_wrote.group(1)) / 1024.0
+            speed_txt = m_wrote.group(3).strip()
+            self._emit(89.5, "写入完成 · 准备校验", f"{wrote_kb:.1f} KB · {speed_txt}")
+            return
+
+        if "verify started" in low:
+            self._emit(91.5, "正在校验 Flash", "比对 Flash 数据完整性...")
+            return
+
+        if "verified ok" in low:
+            self._emit(96.0, "校验通过 · 复位启动", "正在复位并启动 MCU...")
+            return
+
+        if "programming finished" in low:
+            self._emit(98.5, "确认 MCU 运行状态", "检查内核是否恢复运行...")
+            return
 
 
 class OpenOCDFlasher:
@@ -212,20 +371,31 @@ class OpenOCDFlasher:
         if ext not in (".hex", ".bin", ".elf"):
             return FlashResult(False, f"不支持的固件格式：{ext}（仅支持 .hex / .bin / .elf）")
 
-        if progress_cb:
-            progress_cb(12, "准备烧录镜像...")
-
-        # Stage to ASCII temp path to avoid Chinese characters or Tcl brace issues
-        stage_dir = Path(tempfile.gettempdir()) / "cmfoc_flasher_stage"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        stage_file = stage_dir / f"cmfoc_stage{ext}"
-        shutil.copy2(fw, stage_file)
-        tcl_path = str(stage_file.resolve()).replace("\\", "/")
-
         if ext == ".bin":
             addr = bin_base_addr.strip() or "0x08000000"
             if not re.fullmatch(r"0x[0-9a-fA-F]+", addr):
                 return FlashResult(False, f"无效的 .bin 烧录基址：{addr}")
+
+        if progress_cb:
+            progress_cb(5.0, "准备烧录镜像", fw.name)
+
+        image_bytes = estimate_firmware_flash_bytes(fw)
+
+        # Stage to a fresh ASCII temp file without preserving source attributes (e.g. ReadOnly)
+        stage_dir = Path(tempfile.gettempdir()) / "cmfoc_flasher_stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=stage_dir, prefix="cmfoc_stage_", suffix=ext, delete=False
+        ) as tf:
+            stage_file = Path(tf.name)
+        try:
+            shutil.copyfile(fw, stage_file)
+        except Exception as e:
+            _safe_unlink(stage_file)
+            return FlashResult(False, f"准备临时烧录文件失败：{e}")
+        tcl_path = str(stage_file.resolve()).replace("\\", "/")
+
+        if ext == ".bin":
             program_cmd = f"program {{{tcl_path}}} verify {addr}"
         else:
             program_cmd = f"program {{{tcl_path}}} verify"
@@ -250,39 +420,22 @@ class OpenOCDFlasher:
         ]
 
         if progress_cb:
-            progress_cb(22, "正在通过 DAPLink 连接目标芯片...")
+            size_hint = f"{image_bytes / 1024:.1f} KB" if image_bytes > 0 else fw.name
+            progress_cb(8.0, "连接 DAPLink 中", f"镜像体积 {size_hint}")
 
-        def _on_line(line: str) -> None:
-            if not progress_cb:
-                return
-            low = line.lower()
-            if "swd dpidr" in low or "cortex-m" in low:
-                progress_cb(35, "已识别 GD32F527RM · 准备擦写 Flash...")
-            elif "programming started" in low or "auto erase enabled" in low:
-                progress_cb(52, "正在擦除并写入 Flash...")
-            elif "wrote " in low and "bytes" in low:
-                progress_cb(72, "写入完成 · 正在校验 Flash...")
-            elif "verify started" in low:
-                progress_cb(82, "正在校验 Flash 数据完整性...")
-            elif "verified ok" in low:
-                progress_cb(92, "校验通过 · 正在复位并启动固件...")
-            elif "programming finished" in low:
-                progress_cb(96, "正在确认 MCU 正常运行...")
+        parser = _GD32FlashProgressParser(image_bytes=image_bytes, progress_cb=progress_cb)
 
         try:
-            rc, raw = self._run_openocd(extra, log_cb=log_cb, line_handler=_on_line, timeout_sec=120)
+            rc, raw = self._run_openocd(extra, log_cb=log_cb, line_handler=parser.feed, timeout_sec=120)
         except Exception as e:
             return FlashResult(False, str(e), time.monotonic() - t0)
         finally:
-            try:
-                stage_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _safe_unlink(stage_file)
 
         elapsed = time.monotonic() - t0
         if rc == 0:
             if progress_cb:
-                progress_cb(100, "烧录并校验成功！固件已运行")
+                progress_cb(100.0, "烧录并校验成功", f"耗时 {elapsed:.1f}s · 固件已运行")
             return FlashResult(True, f"烧录并校验成功（耗时 {elapsed:.1f}s）", elapsed, raw)
 
         diag = _diagnose_openocd_error(raw)
@@ -318,6 +471,16 @@ class OpenOCDFlasher:
         if rc == 0:
             return FlashResult(True, f"目标芯片已成功复位并恢复运行（{elapsed:.1f}s）", elapsed, raw)
         return FlashResult(False, _diagnose_openocd_error(raw), elapsed, raw)
+
+
+def _safe_unlink(path: Path) -> None:
+    """Remove a file even if Windows ReadOnly attribute is set."""
+    try:
+        if path.exists():
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _classify_openocd_line(line: str) -> str:

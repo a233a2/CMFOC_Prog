@@ -1,6 +1,6 @@
 [project]
 name = "cmfoc-flasher"
-version = "1.0.0"
+version = "1.1.0"
 description = "CMFOC Firmware Flasher — Online/Offline DAPLink (CMSIS-DAP) Flasher for CMFOC_Prog & CMFOC_XCP_Simulink"
 requires-python = ">=3.10"
 dependencies = [
