@@ -345,6 +345,6 @@ void app_cli_reply_help(void)
         "  DTCAL <1|2> | DT <m> <ON|OFF> | DTSET <m> <ns> [blend_mA]\r\n"
         "  MOTORID <1|2> [I_test_A] [FULL|STATIC] | MOTORID SHOW <1|2> | MOTORID APPLY <1|2> [mask]\r\n"
         "  STEP <1|2> <CUR|CURQ> <A> [n] | STEP <1|2> SPD <base> <targ> [n] | STEP DUMP\r\n"
-        "  AUDIO <START|STOP|VOL|TONE|DEMO|STATUS> (motor singing: MIDI synth & PCM speaker)\r\n"
+        "  AUDIO <START|STOP|DRIVE|VOL|TONE|DEMO|STATUS> (motor singing: Q-loud/D-quiet synth & PCM)\r\n"
         "  CAN <SHOW|MODE|BAUD|ID|UPLOAD|POS|PRESET|TIMEOUT|FEEDBACK|LOOPBACK>\r\n");
 }

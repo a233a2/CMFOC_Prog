@@ -95,7 +95,7 @@ class TestMotorAudio(unittest.TestCase):
         parser = HybridParser()
         payload = AUDIO_STAT_STRUCT.pack(
             12345,
-            2, 54, 0, 0x03, 0, 285,
+            2, 54, 0, 0x13, 0, 285,
             1, 0, 3, 0x01, 0, 210,
         )
         frame = pack_bin_frame(TYPE_AUDIO_STAT, payload)
@@ -111,6 +111,8 @@ class TestMotorAudio(unittest.TestCase):
         self.assertEqual(st.axes[0].fill_pct, 54)
         self.assertTrue(st.axes[0].active)
         self.assertTrue(st.axes[0].prebuf_ready)
+        self.assertTrue(st.axes[0].q_loud)
+        self.assertFalse(st.axes[1].q_loud)
         self.assertEqual(st.axes[0].peak_ma, 285)
         self.assertEqual(st.axes[1].voices, 3)
 
@@ -209,12 +211,18 @@ class TestMotorAudio(unittest.TestCase):
             self.assertAlmostEqual(tab._motor_rs[0], 0.150, places=3)
             self.assertEqual(tab._pwm_hz, 25000)
 
+            # Verify default Q-loud drive mode and switching to D-quiet
+            self.assertEqual(tab._drive_token(), "Q")
+            tab._cmb_drive.setCurrentIndex(1)
+            self.assertEqual(tab._drive_token(), "D")
+            tab._cmb_drive.setCurrentIndex(0)
+
             # Simulate MCU AUDIO_STAT binary frame
             from cmfoc_studio.protocol.constants import AudioAxisStat, AudioStatusFrame
             st = AudioStatusFrame(
                 host_time=1.0,
                 uptime_ms=500,
-                axes=(AudioAxisStat(2, 60, 0, 0x03, 0, 240), AudioAxisStat(2, 58, 0, 0x03, 0, 220)),
+                axes=(AudioAxisStat(2, 60, 0, 0x13, 0, 240), AudioAxisStat(2, 58, 0, 0x13, 0, 220)),
             )
             tab.on_audio_stat(st)
             self.assertEqual(tab._bar_buf1.value(), 60)

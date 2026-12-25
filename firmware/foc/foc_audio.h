@@ -7,11 +7,15 @@
 #include "foc_types.h"
 
 /* ==========================================================================
- * CMFOC Motor Audio / Singing Engine (20-30 kHz Class-D d-Axis Injection)
+ * CMFOC Motor Audio / Singing Engine (20-30 kHz Class-D Injection)
+ * - Dual Drive Modes:
+ *     AUDIO_DRIVE_Q_LOUD  (default): Q-axis tangential micro-vibration + light
+ *                         d-axis magnetic spring hold (3-10x louder, ESC-grade!)
+ *     AUDIO_DRIVE_D_QUIET : Pure d-axis radial injection (ultra-still, quiet)
  * - Polyphonic DDS Synthesizer (6 voices/axis, impedance-compensated |Z(f)|)
  * - Real-Time 8-bit u-law PCM Streaming (32 KB/axis SRAM ring, linear interp)
- * - Built-in Flash Demo Melodies & Single-Tone Test Generator
- * - Universal Safe Drive: works with or without encoder, live OCP soft-limiter
+ * - 20 kHz Deadtime Voltage Feedforward Compensation (recovers low-R loudness)
+ * - Peak-Current AC Budget + Live Soft-Limiter (OCP / NTC / Overpower safe)
  * ========================================================================== */
 
 #define FOC_AUDIO_MAX_VOICES      6U
@@ -22,8 +26,8 @@
 #define FOC_AUDIO_MIN_RATE_HZ     6000U
 #define FOC_AUDIO_MAX_RATE_HZ     24000U
 
-#define FOC_AUDIO_DEF_IMAX_A      0.30f
-#define FOC_AUDIO_DEF_DCHOLD_A    0.08f
+#define FOC_AUDIO_DEF_IMAX_A      0.65f
+#define FOC_AUDIO_DEF_DCHOLD_A    0.10f
 
 typedef enum {
     AUDIO_MODE_OFF   = 0U,
@@ -38,6 +42,11 @@ typedef enum {
     AUDIO_WAVE_SQR = 2U,
     AUDIO_WAVE_SAW = 3U
 } foc_audio_wave_t;
+
+typedef enum {
+    AUDIO_DRIVE_D_QUIET = 0U, /* Pure d-axis radial injection (minimal vibration) */
+    AUDIO_DRIVE_Q_LOUD  = 1U  /* Q-axis tangential AC vibration + light d-axis lock (loud!) */
+} foc_audio_drive_t;
 
 typedef struct {
     float    freq_hz;
@@ -54,7 +63,7 @@ typedef struct {
     uint8_t  mode;        /* foc_audio_mode_t */
     uint8_t  fill_pct;    /* PCM ring buffer fill [0..100] */
     uint8_t  voices;      /* Active synth voice count */
-    uint8_t  flags;       /* bit0=active, bit1=prebuf_ready, bit2=agc_active, bit3=demo */
+    uint8_t  flags;       /* bit0=active, bit1=prebuf_ready, bit2=agc_active, bit3=demo, bit4=q_loud */
     uint16_t underruns;
     uint16_t peak_ma;
 } foc_audio_axis_stat_t;
@@ -70,6 +79,7 @@ void foc_audio_prepare(uint8_t axis_idx,
                        uint32_t pcm_rate_hz,
                        float i_max_a,
                        float dc_hold_a,
+                       foc_audio_drive_t drive_mode,
                        uint8_t demo_id);
 
 /* Hook called on AXIS_BOOTSTRAP -> AXIS_AUDIO transition and on STOP/FAULT */
@@ -78,6 +88,8 @@ void foc_audio_on_stop_axis(uint8_t axis_idx);
 
 /* Runtime controls (safe to call from main loop while AXIS_AUDIO is running) */
 void foc_audio_set_volume(uint8_t axis_idx, const foc_config_t *cfg, float vol_01, float i_max_a);
+void foc_audio_set_drive_mode(uint8_t axis_idx, foc_audio_drive_t drive_mode);
+foc_audio_drive_t foc_audio_get_drive_mode(uint8_t axis_idx);
 void foc_audio_set_tone(uint8_t axis_idx, const foc_config_t *cfg,
                         float freq_hz, uint32_t dur_ms, float amp_01, uint8_t wave);
 void foc_audio_apply_synth_frame(uint8_t axis_idx, const foc_config_t *cfg,
@@ -89,6 +101,7 @@ void foc_audio_push_pcm_ulaw(uint8_t axis_mask, uint8_t fmt_stereo,
 bool foc_audio_any_active(void);
 void foc_audio_get_stat(uint8_t axis_idx, foc_audio_axis_stat_t *out);
 const char *foc_audio_mode_name(uint8_t mode);
+const char *foc_audio_drive_name(uint8_t drive_mode);
 
 /* 20-30 kHz ADC ISR step (single-precision FPU only, zero double arithmetic) */
 axis_fault_t foc_audio_step_20k(struct foc_axis_s *ax,

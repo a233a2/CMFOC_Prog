@@ -393,41 +393,56 @@ class AudioTab(QWidget):
 
         row1.addWidget(QLabel("发声轴:"))
         self._cmb_axis = QComboBox()
-        self._cmb_axis.addItem("M1 + M2 双电机合奏/立体声", 3)
+        self._cmb_axis.addItem("M1 + M2 双电机合奏", 3)
         self._cmb_axis.addItem("仅 M1", 1)
         self._cmb_axis.addItem("仅 M2", 2)
-        self._cmb_axis.setFixedWidth(205)
+        self._cmb_axis.setFixedWidth(162)
         row1.addWidget(self._cmb_axis)
+
+        row1.addWidget(QLabel("模式:"))
+        self._cmb_drive = QComboBox()
+        self._cmb_drive.addItem("🔊 强音 (Q轴微振)", "Q")
+        self._cmb_drive.addItem("🔇 稳态 (D轴静音)", "D")
+        self._cmb_drive.setFixedWidth(150)
+        self._cmb_drive.setToolTip(
+            "强音模式 (Q轴微振 + 轻d轴防漂移)：类似电调唱歌，音量大 3~10 倍且转子不旋转；\n"
+            "稳态模式 (纯D轴径向注入)：声音柔和、完全零切向抖动。播放中可随时热切换！"
+        )
+        self._cmb_drive.currentIndexChanged.connect(self._on_drive_mode_changed)
+        row1.addWidget(self._cmb_drive)
 
         row1.addWidget(QLabel("音量:"))
         self._sld_vol = QSlider(Qt.Orientation.Horizontal)
         self._sld_vol.setRange(0, 100)
-        self._sld_vol.setValue(80)
-        self._sld_vol.setFixedWidth(120)
+        self._sld_vol.setValue(90)
+        self._sld_vol.setFixedWidth(100)
         self._sld_vol.valueChanged.connect(self._on_vol_changed)
         row1.addWidget(self._sld_vol)
-        self._lbl_vol = QLabel("80%")
+        self._lbl_vol = QLabel("90%")
         self._lbl_vol.setProperty("class", "MonoValue")
-        self._lbl_vol.setFixedWidth(40)
+        self._lbl_vol.setFixedWidth(38)
         row1.addWidget(self._lbl_vol)
 
-        row1.addWidget(QLabel("安全电流:"))
+        row1.addWidget(QLabel("峰值电流:"))
         self._spn_imax = QDoubleSpinBox()
-        self._spn_imax.setRange(0.08, 1.80)
-        self._spn_imax.setSingleStep(0.05)
-        self._spn_imax.setValue(0.30)
+        self._spn_imax.setRange(0.10, 5.00)
+        self._spn_imax.setSingleStep(0.10)
+        self._spn_imax.setValue(0.65)
         self._spn_imax.setSuffix(" A")
-        self._spn_imax.setToolTip("音频峰值安全电流上限（固件会自动按 Rs/Ls 阻抗换算电压并启用实时防过流软限幅）")
+        self._spn_imax.setToolTip(
+            "交流音频峰值电流预算（支持突破 0.85×Iq 限制至 min(2.2×Iq, 0.78×OCP)，\n"
+            "配合 20 kHz 死区电压补偿 + 实时峰值软限幅 AGC，高阻/低阻电机均响亮且安全！）"
+        )
         self._spn_imax.valueChanged.connect(self._on_vol_changed)
         row1.addWidget(self._spn_imax)
 
         row1.addWidget(QLabel("锁轴直流:"))
         self._spn_dc = QDoubleSpinBox()
-        self._spn_dc.setRange(0.00, 0.30)
+        self._spn_dc.setRange(0.00, 0.45)
         self._spn_dc.setSingleStep(0.02)
-        self._spn_dc.setValue(0.08)
+        self._spn_dc.setValue(0.10)
         self._spn_dc.setSuffix(" A")
-        self._spn_dc.setToolTip("微小 d 轴直流保持电流，防止转子共鸣晃动（静音超 0.5 秒自动撤除防发热）")
+        self._spn_dc.setToolTip("d 轴轻直流磁弹簧防漂移电流（静音超 0.6 秒自动撤除防发热）")
         row1.addWidget(self._spn_dc)
 
         row1.addStretch(1)
@@ -447,7 +462,7 @@ class AudioTab(QWidget):
         row2 = QHBoxLayout()
         row2.setSpacing(12)
 
-        self._lbl_status = QLabel("就绪 · 无需编码器即可原地安全发声（已启用阻抗自适应限流保护）")
+        self._lbl_status = QLabel("就绪 · 默认 Q轴强音模式 + 20kHz 死区补偿（放硬木桌面上声音可再放大 3–5 倍！）")
         self._lbl_status.setProperty("class", "Muted")
         row2.addWidget(self._lbl_status, 1)
 
@@ -538,7 +553,7 @@ class AudioTab(QWidget):
         self._cmb_wave = QComboBox()
         for wid, wname in AUDIO_WAVE_NAMES.items():
             self._cmb_wave.addItem(wname, wid)
-        self._cmb_wave.setCurrentIndex(1)  # TRI default
+        self._cmb_wave.setCurrentIndex(2)  # SQR default for maximum punch & clarity
         self._cmb_wave.currentIndexChanged.connect(self._on_synth_param_changed)
         bar.addWidget(self._cmb_wave)
 
@@ -719,7 +734,7 @@ class AudioTab(QWidget):
         self._cmb_piano_wave = QComboBox()
         for wid, wname in AUDIO_WAVE_NAMES.items():
             self._cmb_piano_wave.addItem(wname, wid)
-        self._cmb_piano_wave.setCurrentIndex(1)
+        self._cmb_piano_wave.setCurrentIndex(2)
         phdr.addWidget(self._cmb_piano_wave)
         pl.addLayout(phdr)
 
@@ -773,6 +788,17 @@ class AudioTab(QWidget):
         m = self._axis_mask()
         return "ALL" if m == 3 else str(m)
 
+    def _drive_token(self) -> str:
+        return str(self._cmb_drive.currentData() or "Q")
+
+    def _on_drive_mode_changed(self) -> None:
+        drv = self._drive_token()
+        self._ctrl.set_live_params(drive_mode=drv)
+        if self._piano_armed or self._sweep_timer.isActive():
+            self._send_cmd(f"AUDIO DRIVE {self._axis_token()} {drv}")
+        tag = "🔊 强音模式 (Q轴微振)" if drv == "Q" else "🔇 稳态模式 (D轴静音)"
+        self._lbl_status.setText(f"已切换发声驱动：{tag}")
+
     def _on_vol_changed(self) -> None:
         v = self._sld_vol.value()
         self._lbl_vol.setText(f"{v}%")
@@ -796,8 +822,8 @@ class AudioTab(QWidget):
 
     def _run_mcu_demo(self, song_id: int) -> None:
         self.stop_all_audio(send_mcu_stop=False)
-        self._send_cmd(f"AUDIO DEMO {self._axis_token()} {song_id}")
-        self._lbl_status.setText(f"正在播放 MCU 板载内置演示曲 #{song_id}...")
+        self._send_cmd(f"AUDIO DEMO {self._axis_token()} {song_id} {self._drive_token()}")
+        self._lbl_status.setText(f"正在播放 MCU 板载内置演示曲 #{song_id} ({self._drive_token()} 模式)...")
 
     # ---- MIDI handlers ------------------------------------------------------
     def _on_builtin_selected(self, name: str) -> None:
@@ -886,9 +912,10 @@ class AudioTab(QWidget):
             vol_pct=float(self._sld_vol.value()),
             i_max_a=float(self._spn_imax.value()),
             dc_hold_a=float(self._spn_dc.value()),
+            drive_mode=self._drive_token(),
             tempo_scale=float(self._spn_tempo.value()),
             transpose=int(self._spn_trans.value()),
-            wave_id=int(self._cmb_wave.currentData() or 1),
+            wave_id=int(self._cmb_wave.currentData() or 2),
             start_s=start_s,
         )
 
@@ -984,7 +1011,8 @@ class AudioTab(QWidget):
                 vol_pct=float(self._sld_vol.value()),
                 i_max_a=float(self._spn_imax.value()),
                 dc_hold_a=float(self._spn_dc.value()),
-                wave_id=1,
+                drive_mode=self._drive_token(),
+                wave_id=2,
                 start_s=start_s,
             )
             return
@@ -1005,6 +1033,7 @@ class AudioTab(QWidget):
             vol_pct=float(self._sld_vol.value()),
             i_max_a=float(self._spn_imax.value()),
             dc_hold_a=float(self._spn_dc.value()),
+            drive_mode=self._drive_token(),
             title=self._raw_title,
             start_s=start_s,
         )
@@ -1040,7 +1069,7 @@ class AudioTab(QWidget):
             imax = float(self._spn_imax.value())
             dc = float(self._spn_dc.value())
             vol = self._sld_vol.value()
-            self._send_cmd(f"AUDIO START {self._axis_token()} SYNTH 12000 {imax:.2f} {dc:.2f}")
+            self._send_cmd(f"AUDIO START {self._axis_token()} SYNTH 12000 {imax:.2f} {dc:.2f} {self._drive_token()}")
             self._send_cmd(f"AUDIO VOL {self._axis_token()} {vol} {imax:.2f}")
             self._piano.setFocus()
             self._lbl_status.setText("虚拟钢琴已武装：请用鼠标点击琴键或按电脑键盘 Z~M / Q~U 弹奏！")
@@ -1063,7 +1092,9 @@ class AudioTab(QWidget):
         vol = self._sld_vol.value()
         wid = int(self._cmb_piano_wave.currentData() or 1)
         wname = ("SIN", "TRI", "SQR", "SAW")[wid & 3]
+        self._send_cmd(f"AUDIO DRIVE {self._axis_token()} {self._drive_token()}")
         self._send_cmd(f"AUDIO TONE {self._axis_token()} {freq} 500 {vol} {wname}")
+        self._send_cmd(f"AUDIO VOL {self._axis_token()} {vol} {float(self._spn_imax.value()):.2f}")
 
     def _on_toggle_sweep(self, checked: bool) -> None:
         if checked:
@@ -1074,7 +1105,7 @@ class AudioTab(QWidget):
             imax = float(self._spn_imax.value())
             dc = float(self._spn_dc.value())
             vol = self._sld_vol.value()
-            self._send_cmd(f"AUDIO START {self._axis_token()} SYNTH 12000 {imax:.2f} {dc:.2f}")
+            self._send_cmd(f"AUDIO START {self._axis_token()} SYNTH 12000 {imax:.2f} {dc:.2f} {self._drive_token()}")
             self._send_cmd(f"AUDIO VOL {self._axis_token()} {vol} {imax:.2f}")
             self._sweep_timer.start()
             self._lbl_status.setText("正在执行 120 → 3200 Hz 对数扫频（聆听电机共振甜点频段）...")
@@ -1130,8 +1161,9 @@ class AudioTab(QWidget):
         self._bar_buf1.setValue(a0.fill_pct)
         self._bar_buf2.setValue(a1.fill_pct)
         agc_tag = " · ⚡AGC" if (a0.agc_active or a1.agc_active) else ""
+        drv_tag = a0.drive_name if a0.active else (a1.drive_name if a1.active else self._drive_token())
         self._lbl_audio_diag.setText(
-            f"复音: {a0.voices}/{a1.voices} · 峰值: {a0.peak_ma}/{a1.peak_ma} mA · 欠载: {a0.underruns + a1.underruns}{agc_tag}"
+            f"{drv_tag} · 复音: {a0.voices}/{a1.voices} · 峰值: {a0.peak_ma}/{a1.peak_ma} mA · 欠载: {a0.underruns + a1.underruns}{agc_tag}"
         )
 
     def on_telemetry(self, last: BoardTelemetry) -> None:

@@ -11,8 +11,8 @@
 
 #define CMFOC_FW_MAJOR          1U
 #define CMFOC_FW_MINOR          8U
-#define CMFOC_FW_PATCH          0U
-#define CMFOC_FW_VERSION_STR    "1.8.0"
+#define CMFOC_FW_PATCH          1U
+#define CMFOC_FW_VERSION_STR    "1.8.1"
 
 /* Unified protocol version: major in high nibble (1), minor in low nibble (0) */
 #define CMFOC_PROTO_MAJOR       1U

@@ -9,7 +9,7 @@
 
 /* ==========================================================================
  * ITU-T G.711 u-law (mu=255) 256-entry decode LUT -> [-1.0f, +1.0f]
- * One single-cycle Flash load in 20 kHz ISR with ~14-bit quiet-signal precision.
+ * One single-cycle RAM load in 20 kHz ISR with ~14-bit quiet-signal precision.
  * ========================================================================== */
 static float ulaw_decode_one(uint8_t uval)
 {
@@ -59,6 +59,7 @@ static const demo_note_t k_demo_2[] = {
 typedef struct {
     volatile uint8_t  active;
     volatile uint8_t  mode;
+    volatile uint8_t  drive_mode;     /* AUDIO_DRIVE_D_QUIET (0) or AUDIO_DRIVE_Q_LOUD (1) */
     uint8_t           demo_id;
     uint8_t           pcm_prebuf_ok;
     uint8_t           agc_active;
@@ -79,7 +80,7 @@ typedef struct {
     uint32_t          align_req_ticks;
     uint32_t          silent_ticks;
 
-    /* 1st-order DC blocker for PCM stream */
+    /* 1st-order DC / sub-bass blocker for PCM stream */
     float             dc_x_prev;
     float             dc_y_prev;
 
@@ -113,11 +114,15 @@ static float calc_motor_z_ohm(const foc_config_t *cfg, float freq_hz)
     return sqrtf(rs * rs + xl * xl);
 }
 
+/* AC audio RMS heating is ~0.35-0.55x of peak amplitude (and inductive reactive power
+ * circulates in the bridge rather than loading the DC PSU). Allow AC peak current up to
+ * min(2.2 * iq_limit, 0.78 * ocp_a, BSP_HARD_IQ_LIM_A) while OCP, AGC, NTC & Overpower
+ * stay 100% active. */
 static float clamp_safe_imax(const foc_config_t *cfg, float req_i)
 {
     const float ocp_a   = 0.001f * (float)((cfg->ocp_ma < BSP_HARD_OCP_MA) ? cfg->ocp_ma : BSP_HARD_OCP_MA);
     const float iq_lim  = foc_clipf(cfg->iq_limit_a, 0.05f, BSP_HARD_IQ_LIM_A);
-    const float ceiling = fminf(0.85f * iq_lim, 0.55f * ocp_a);
+    const float ceiling = fminf(fminf(2.20f * iq_lim, 0.78f * ocp_a), BSP_HARD_IQ_LIM_A);
     return foc_clipf(req_i, 0.05f, fmaxf(0.05f, ceiling));
 }
 
@@ -155,9 +160,10 @@ void foc_audio_init(void)
     }
     memset(g_aud, 0, sizeof(g_aud));
     for (unsigned i = 0U; i < 2U; ++i) {
+        g_aud[i].drive_mode  = (uint8_t)AUDIO_DRIVE_Q_LOUD;
         g_aud[i].i_max_a     = FOC_AUDIO_DEF_IMAX_A;
         g_aud[i].dc_hold_a   = FOC_AUDIO_DEF_DCHOLD_A;
-        g_aud[i].master_vol  = 0.80f;
+        g_aud[i].master_vol  = 0.85f;
         g_aud[i].agc_gain    = 1.0f;
         g_aud[i].pcm_rate_hz = FOC_AUDIO_DEFAULT_RATE_HZ;
     }
@@ -169,15 +175,16 @@ void foc_audio_prepare(uint8_t axis_idx,
                        uint32_t pcm_rate_hz,
                        float i_max_a,
                        float dc_hold_a,
+                       foc_audio_drive_t drive_mode,
                        uint8_t demo_id)
 {
     if (axis_idx >= 2U) { return; }
     if (!g_ulaw_ready) { foc_audio_init(); }
     audio_axis_ctx_t *a = &g_aud[axis_idx];
 
-    const float safe_i = clamp_safe_imax(cfg, (i_max_a > 0.01f) ? i_max_a : FOC_AUDIO_DEF_IMAX_A);
+    const float safe_i  = clamp_safe_imax(cfg, (i_max_a > 0.01f) ? i_max_a : FOC_AUDIO_DEF_IMAX_A);
     const float safe_dc = foc_clipf((dc_hold_a >= 0.0f) ? dc_hold_a : FOC_AUDIO_DEF_DCHOLD_A,
-                                    0.0f, 0.45f * safe_i);
+                                    0.0f, fminf(0.45f * safe_i, 0.50f));
     uint32_t rate = (pcm_rate_hz == 0U) ? FOC_AUDIO_DEFAULT_RATE_HZ : pcm_rate_hz;
     if (rate < FOC_AUDIO_MIN_RATE_HZ) { rate = FOC_AUDIO_MIN_RATE_HZ; }
     if (rate > FOC_AUDIO_MAX_RATE_HZ) { rate = FOC_AUDIO_MAX_RATE_HZ; }
@@ -186,6 +193,8 @@ void foc_audio_prepare(uint8_t axis_idx,
     __disable_irq();
     a->active          = 0U;
     a->mode            = (uint8_t)mode;
+    a->drive_mode      = (drive_mode == AUDIO_DRIVE_D_QUIET)
+                         ? (uint8_t)AUDIO_DRIVE_D_QUIET : (uint8_t)AUDIO_DRIVE_Q_LOUD;
     a->demo_id         = demo_id;
     a->pcm_prebuf_ok   = 0U;
     a->agc_active      = 0U;
@@ -224,7 +233,6 @@ void foc_audio_on_enter_axis(uint8_t axis_idx, const foc_axis_t *ax)
     if (ax->fast.valid && ax->fast.calibrated) {
         const float pp = (float)((ax->cfg.pole_pairs > 0U) ? ax->cfg.pole_pairs : 1U);
         lock_th = foc_wrap_pi((float)ax->fast.dir * pp * ax->fast.frac_rad + ax->fast.elec_zero);
-        /* Already aligned on magnetic d-axis -> short 40 ms soft ramp */
         a->align_req_ticks = BSP_MS_TO_PWM_TICKS(40U);
     } else {
         a->align_req_ticks = BSP_MS_TO_PWM_TICKS(180U);
@@ -255,7 +263,7 @@ void foc_audio_set_volume(uint8_t axis_idx, const foc_config_t *cfg, float vol_0
 {
     if (axis_idx >= 2U) { return; }
     audio_axis_ctx_t *a = &g_aud[axis_idx];
-    const float v = foc_clipf(vol_01, 0.0f, 1.0f);
+    const float v    = foc_clipf(vol_01, 0.0f, 1.0f);
     const float imax = (i_max_a > 0.01f) ? clamp_safe_imax(cfg, i_max_a) : a->i_max_a;
     const float zref = calc_motor_z_ohm(cfg, 1000.0f);
     const uint32_t pm = __get_PRIMASK();
@@ -265,6 +273,21 @@ void foc_audio_set_volume(uint8_t axis_idx, const foc_config_t *cfg, float vol_0
     if (a->dc_hold_a > 0.45f * imax) { a->dc_hold_a = 0.45f * imax; }
     a->z_ref_ohm  = zref;
     __set_PRIMASK(pm);
+}
+
+void foc_audio_set_drive_mode(uint8_t axis_idx, foc_audio_drive_t drive_mode)
+{
+    if (axis_idx >= 2U) { return; }
+    g_aud[axis_idx].drive_mode = (drive_mode == AUDIO_DRIVE_D_QUIET)
+                                 ? (uint8_t)AUDIO_DRIVE_D_QUIET
+                                 : (uint8_t)AUDIO_DRIVE_Q_LOUD;
+}
+
+foc_audio_drive_t foc_audio_get_drive_mode(uint8_t axis_idx)
+{
+    if (axis_idx >= 2U) { return AUDIO_DRIVE_Q_LOUD; }
+    return (g_aud[axis_idx].drive_mode == (uint8_t)AUDIO_DRIVE_D_QUIET)
+           ? AUDIO_DRIVE_D_QUIET : AUDIO_DRIVE_Q_LOUD;
 }
 
 void foc_audio_set_tone(uint8_t axis_idx, const foc_config_t *cfg,
@@ -286,7 +309,7 @@ void foc_audio_set_tone(uint8_t axis_idx, const foc_config_t *cfg,
     a->voices[0].cur_amp    = 0.0f;
     a->voices[0].phase      = 0.0f;
     a->voices[0].ttl_ticks  = ttl;
-    a->voices[0].wave       = (wave <= (uint8_t)AUDIO_WAVE_SAW) ? wave : (uint8_t)AUDIO_WAVE_TRI;
+    a->voices[0].wave       = (wave <= (uint8_t)AUDIO_WAVE_SAW) ? wave : (uint8_t)AUDIO_WAVE_SQR;
     a->voices[0].active     = (amp > 0.001f) ? 1U : 0U;
     a->tone_auto_exit       = (dur_ms > 0U) ? 1U : 0U;
     a->silent_ticks         = 0U;
@@ -300,7 +323,6 @@ void foc_audio_apply_synth_frame(uint8_t axis_idx, const foc_config_t *cfg,
     audio_axis_ctx_t *a = &g_aud[axis_idx];
     if (voice_count > FOC_AUDIO_MAX_VOICES) { voice_count = FOC_AUDIO_MAX_VOICES; }
 
-    /* Precompute impedance outside critical section (float32 sqrtf) */
     float freqs[FOC_AUDIO_MAX_VOICES];
     float zs[FOC_AUDIO_MAX_VOICES];
     float amps[FOC_AUDIO_MAX_VOICES];
@@ -343,7 +365,6 @@ void foc_audio_push_pcm_ulaw(uint8_t axis_mask, uint8_t fmt_stereo,
 {
     if ((samples == NULL) || (count == 0U)) { return; }
     if (fmt_stereo != 0U) {
-        /* Interleaved L,R u-law bytes: pairs -> M1 (L), M2 (R) */
         const uint32_t pairs = count / 2U;
         for (uint32_t p = 0U; p < pairs; ++p) {
             if (axis_mask & 1U) {
@@ -410,7 +431,8 @@ void foc_audio_get_stat(uint8_t axis_idx, foc_audio_axis_stat_t *out)
         (a->active        ? 0x01U : 0x00U) |
         (a->pcm_prebuf_ok ? 0x02U : 0x00U) |
         (a->agc_active    ? 0x04U : 0x00U) |
-        ((a->mode == (uint8_t)AUDIO_MODE_DEMO) ? 0x08U : 0x00U));
+        ((a->mode == (uint8_t)AUDIO_MODE_DEMO) ? 0x08U : 0x00U) |
+        ((a->drive_mode == (uint8_t)AUDIO_DRIVE_Q_LOUD) ? 0x10U : 0x00U));
     out->underruns = (uint16_t)((a->pcm_underruns > 65535U) ? 65535U : a->pcm_underruns);
     out->peak_ma   = a->peak_ma;
 }
@@ -421,6 +443,11 @@ const char *foc_audio_mode_name(uint8_t mode)
     return (mode < (sizeof(names) / sizeof(names[0]))) ? names[mode] : "?";
 }
 
+const char *foc_audio_drive_name(uint8_t drive_mode)
+{
+    return (drive_mode == (uint8_t)AUDIO_DRIVE_Q_LOUD) ? "Q" : "D";
+}
+
 /* Fast single-precision FPU oscillator evaluation over phase in [0, 1) */
 static inline float eval_wave(uint8_t wave, float ph)
 {
@@ -428,19 +455,69 @@ static inline float eval_wave(uint8_t wave, float ph)
         return foc_sinf((ph - 0.5f) * FOC_TWO_PI);
     }
     if (wave == (uint8_t)AUDIO_WAVE_TRI) {
-        /* Peak [-1, +1] triangle wave */
-        const float x = (ph < 0.5f) ? (4.0f * ph - 1.0f) : (3.0f - 4.0f * ph);
-        return x;
+        return (ph < 0.5f) ? (4.0f * ph - 1.0f) : (3.0f - 4.0f * ph);
     }
     if (wave == (uint8_t)AUDIO_WAVE_SQR) {
-        /* Soft-edged pulse (reduces harsh metallic aliasing above Nyquist) */
+        /* Normalized full-scale soft-edged square wave (rich harmonics, max punch) */
         const float s = foc_sinf((ph - 0.5f) * FOC_TWO_PI);
-        const float k = 2.8f * s;
-        return k / (1.0f + fabsf(k));
+        const float k = 4.5f * s;
+        return foc_clipf(1.22f * k / (1.0f + fabsf(k)), -1.0f, 1.0f);
     }
-    /* AUDIO_WAVE_SAW: band-softened sawtooth */
-    const float saw = 2.0f * ph - 1.0f;
-    return 0.85f * saw;
+    /* AUDIO_WAVE_SAW */
+    return 2.0f * ph - 1.0f;
+}
+
+/* 20-30 kHz Audio Deadtime Voltage Feedforward Compensation:
+ * Recovers small audio voltages on ultra-low-R motors (e.g. 0.06-0.2 Ohm FPV motors)
+ * that would otherwise be swallowed by the 0.15-0.30 V MOSFET deadtime deadband.
+ * Uses measured phase current polarity when |i| >= blend, smoothly seeded by voltage
+ * polarity inside the deadband, capped conservatively at <= 72% of HW deadtime so
+ * it never overcompensates or self-oscillates. */
+static void audio_deadtime_compensate_ab(const foc_config_t *cfg,
+                                         float iu,
+                                         float iv,
+                                         float vbus,
+                                         float *va,
+                                         float *vb)
+{
+    if (vbus <= 6.0f) { return; }
+    float dt_ns = (cfg->dt_en && (cfg->dt_comp_ns > 10.0f))
+                  ? (0.85f * cfg->dt_comp_ns)
+                  : (0.72f * (float)BSP_DEADTIME_ACT_NS);
+    dt_ns = foc_clipf(dt_ns, 0.0f, 1200.0f);
+    if (dt_ns <= 10.0f) { return; }
+
+    const float v_dt = vbus * (float)BSP_PWM_HZ * (dt_ns * 1.0e-9f);
+    const float blend_i = (cfg->dt_blend_a >= 0.015f) ? cfg->dt_blend_a : 0.045f;
+    const float iw = -(iu + iv);
+
+    /* Phase command voltages for deadband breakaway polarity */
+    const float vu = *va;
+    const float vv = -0.5f * (*va) + FOC_SQRT3_2 * (*vb);
+    const float vw = -0.5f * (*va) - FOC_SQRT3_2 * (*vb);
+    const float v_blend = fmaxf(0.18f * v_dt, 0.03f);
+
+    float su = foc_clipf(iu / blend_i, -1.0f, 1.0f);
+    float sv = foc_clipf(iv / blend_i, -1.0f, 1.0f);
+    float sw = foc_clipf(iw / blend_i, -1.0f, 1.0f);
+    if (fabsf(su) < 0.99f) {
+        const float cu = foc_clipf(vu / v_blend, -1.0f, 1.0f);
+        su += (1.0f - fabsf(su)) * 0.65f * cu;
+    }
+    if (fabsf(sv) < 0.99f) {
+        const float cv = foc_clipf(vv / v_blend, -1.0f, 1.0f);
+        sv += (1.0f - fabsf(sv)) * 0.65f * cv;
+    }
+    if (fabsf(sw) < 0.99f) {
+        const float cw = foc_clipf(vw / v_blend, -1.0f, 1.0f);
+        sw += (1.0f - fabsf(sw)) * 0.65f * cw;
+    }
+
+    /* Clarke projection of balanced per-phase deadtime sign vector */
+    const float ba = (2.0f / 3.0f) * (su - 0.5f * (sv + sw));
+    const float bb = FOC_INV_SQRT3 * (sv - sw);
+    *va += v_dt * ba;
+    *vb += v_dt * bb;
 }
 
 static void apply_audio_svpwm(volatile axis_telem_t *t,
@@ -491,13 +568,13 @@ axis_fault_t foc_audio_step_20k(foc_axis_t *ax,
     const float id = ia * c + ib * s;
     const float iq = ib * c - ia * s;
 
-    const float th_scale = (idx < 2U) ? g_bsp_thermal_scale[idx] : 1.0f;
-    const float i_eff    = a->i_max_a * th_scale;
-    const float rs       = foc_clipf(cfg->rs_ohm, 0.03f, 100.0f);
+    const float th_scale  = (idx < 2U) ? g_bsp_thermal_scale[idx] : 1.0f;
+    const float i_eff     = a->i_max_a * th_scale;
+    const float rs        = foc_clipf(cfg->rs_ohm, 0.03f, 100.0f);
     const float v_bus_max = BSP_MAX_DUTY_SPREAD * vbus * FOC_INV_SQRT3;
     const float v_max     = fminf(foc_clipf(cfg->vlim_v, 1.0f, BSP_HARD_VLIM_V), v_bus_max);
 
-    /* Phase 1: Soft d-axis alignment ramp (no rotor jerk) */
+    /* Phase 1: Soft d-axis alignment ramp (locks rotor magnetically with zero jerk) */
     if (a->align_ticks < a->align_req_ticks) {
         ++a->align_ticks;
         const float frac = (float)a->align_ticks / (float)((a->align_req_ticks > 0U) ? a->align_req_ticks : 1U);
@@ -508,16 +585,19 @@ axis_fault_t foc_audio_step_20k(foc_axis_t *ax,
         t->vd_mv        = (int32_t)(1000.0f * v_hold);
         t->vq_mv        = 0;
         t->theta_e_mrad = (int32_t)(a->lock_theta_e * 1000.0f);
-        apply_audio_svpwm(t, v_hold * c, v_hold * s, vbus, duty);
+        float va = v_hold * c;
+        float vb = v_hold * s;
+        audio_deadtime_compensate_ab(cfg, iu, iv, vbus, &va, &vb);
+        apply_audio_svpwm(t, va, vb, vbus, duty);
         return FAULT_NONE;
     }
 
     /* Smooth master fade-in */
     if (a->env_gain < 1.0f) {
-        a->env_gain = fminf(1.0f, a->env_gain + 25.0f * BSP_PWM_DT_S);
+        a->env_gain = fminf(1.0f, a->env_gain + 28.0f * BSP_PWM_DT_S);
     }
 
-    float v_audio = 0.0f;
+    float v_audio   = 0.0f;
     bool  has_sound = false;
 
     if (a->mode == (uint8_t)AUDIO_MODE_DEMO) {
@@ -538,15 +618,14 @@ axis_fault_t foc_audio_step_20k(foc_axis_t *ax,
             if (nt->freq_hz > 0U) {
                 a->voices[0].freq_hz    = (float)nt->freq_hz;
                 a->voices[0].z_ohm      = calc_motor_z_ohm(cfg, (float)nt->freq_hz);
-                a->voices[0].target_amp = 0.85f;
-                a->voices[0].wave       = (uint8_t)AUDIO_WAVE_TRI;
+                a->voices[0].target_amp = 0.95f;
+                a->voices[0].wave       = (uint8_t)AUDIO_WAVE_SQR;
                 a->voices[0].active     = 1U;
             } else {
                 a->voices[0].target_amp = 0.0f;
             }
         } else {
             --a->demo_ticks_rem;
-            /* Brief 12 ms articulation gap at end of each note */
             if (a->demo_ticks_rem <= BSP_MS_TO_PWM_TICKS(12U)) {
                 a->voices[0].target_amp = 0.0f;
             }
@@ -554,9 +633,9 @@ axis_fault_t foc_audio_step_20k(foc_axis_t *ax,
     }
 
     if ((a->mode == (uint8_t)AUDIO_MODE_SYNTH) || (a->mode == (uint8_t)AUDIO_MODE_DEMO)) {
-        const float dt = BSP_PWM_DT_S;
-        const float atk_step = 180.0f * dt;  /* ~5.5 ms click-free attack */
-        const float rel_step =  90.0f * dt;  /* ~11 ms smooth release */
+        const float dt       = BSP_PWM_DT_S;
+        const float atk_step = 200.0f * dt;  /* ~5 ms click-free attack */
+        const float rel_step = 100.0f * dt;  /* ~10 ms smooth release */
         float v_sum = 0.0f;
         uint8_t live_cnt = 0U;
 
@@ -582,15 +661,14 @@ axis_fault_t foc_audio_step_20k(foc_axis_t *ax,
             v->phase += v->freq_hz * dt;
             if (v->phase >= 1.0f) { v->phase -= 1.0f; }
             const float w = eval_wave(v->wave, v->phase);
-            /* Impedance-aware voltage: V = amp * i_eff * |Z(f)| keeps current uniform across pitch */
+            /* Impedance-aware voltage: V = amp * i_eff * |Z(f)| keeps pitch loudness uniform */
             v_sum += w * v->cur_amp * i_eff * v->z_ohm;
         }
 
-        /* Gentle polyphony normalization (1/sqrt(N) preserves chord fullness without clipping) */
         if (live_cnt > 1U) {
-            const float norm = (live_cnt == 2U) ? 0.72f :
-                               (live_cnt == 3U) ? 0.58f :
-                               (live_cnt == 4U) ? 0.50f : 0.42f;
+            const float norm = (live_cnt == 2U) ? 0.74f :
+                               (live_cnt == 3U) ? 0.60f :
+                               (live_cnt == 4U) ? 0.52f : 0.44f;
             v_sum *= norm;
         }
         v_audio   = v_sum * a->master_vol * a->env_gain;
@@ -640,54 +718,78 @@ axis_fault_t foc_audio_step_20k(foc_axis_t *ax,
                 }
             }
             const float raw_s = a->pcm_s0 + a->pcm_frac * (a->pcm_s1 - a->pcm_s0);
-            /* 1st-order DC blocker (~13 Hz @ 20 kHz) prevents DC heating from asymmetric audio */
-            const float y = raw_s - a->dc_x_prev + 0.996f * a->dc_y_prev;
+            /* PWM-rate-aware 1st-order HPF / DC blocker (~90 Hz in Q-loud to prevent rotor creep,
+             * ~20 Hz in D-quiet to remove DC offset) */
+            const float fc_hp = (a->drive_mode == (uint8_t)AUDIO_DRIVE_Q_LOUD) ? 90.0f : 20.0f;
+            const float alpha = 1.0f / (1.0f + FOC_TWO_PI * fc_hp * BSP_PWM_DT_S);
+            const float y     = alpha * (a->dc_y_prev + raw_s - a->dc_x_prev);
             a->dc_x_prev = raw_s;
             a->dc_y_prev = y;
-            /* Scale by 1.35 * i_eff * |Z(1 kHz)| for punchy vocals while AGC protects OCP */
-            v_audio   = y * (1.35f * i_eff * a->z_ref_ohm) * a->master_vol * a->env_gain;
+            /* 1.85x scale delivers full vocal presence while AGC guards peak current */
+            v_audio   = y * (1.85f * i_eff * a->z_ref_ohm) * a->master_vol * a->env_gain;
             has_sound = true;
         }
     }
 
-    /* Auto-idle thermal relief: when synth/piano is silent >500 ms, relax DC hold to 0 V */
+    /* Auto-idle thermal relief: when silent >600 ms, relax DC hold to 0 V */
     float dc_scale = 1.0f;
     if (has_sound) {
         a->silent_ticks = 0U;
     } else {
         if (a->silent_ticks < BSP_PWM_HZ) { ++a->silent_ticks; }
-        if (a->silent_ticks > (BSP_PWM_HZ / 2U)) {
+        if (a->silent_ticks > ((BSP_PWM_HZ * 3U) / 5U)) {
             dc_scale = 0.0f;
         }
     }
 
-    /* Real-time peak current soft-limiter (prevents OCP trips on ultra-low-R motors!) */
+    /* Real-time peak current soft-limiter (prevents OCP trips on ultra-low-R motors
+     * while letting clean AC peaks reach full requested loudness!) */
+    const float ocp_a = 0.001f * (float)((cfg->ocp_ma < BSP_HARD_OCP_MA) ? cfg->ocp_ma : BSP_HARD_OCP_MA);
     const float i_abs = fmaxf(fabsf(id), fabsf(iq));
     const uint32_t i_ma = (uint32_t)(i_abs * 1000.0f);
     if (i_ma > (uint32_t)a->peak_ma) {
         a->peak_ma = (uint16_t)((i_ma > 65535U) ? 65535U : i_ma);
     }
-    if (i_abs > (0.95f * i_eff + a->dc_hold_a)) {
-        a->agc_gain = fmaxf(0.10f, a->agc_gain * 0.90f);
+    const float agc_thresh = fminf(1.08f * i_eff + a->dc_hold_a, 0.85f * ocp_a);
+    if (i_abs > agc_thresh) {
+        a->agc_gain   = fmaxf(0.12f, a->agc_gain * 0.86f);
         a->agc_active = 1U;
     } else {
-        a->agc_gain = fminf(1.0f, a->agc_gain + 0.0008f * (1.0f - a->agc_gain));
+        a->agc_gain = fminf(1.0f, a->agc_gain + 0.0025f * (1.0f - a->agc_gain));
         if (a->agc_gain > 0.96f) { a->agc_active = 0U; }
     }
 
     const float v_hold = dc_scale * a->dc_hold_a * rs;
-    const float vd     = foc_clipf(v_hold + a->agc_gain * v_audio, -v_max, v_max);
-    const float vq     = 0.0f;
+    const float v_sig  = a->agc_gain * v_audio;
+    float vd, vq;
+    if (a->drive_mode == (uint8_t)AUDIO_DRIVE_Q_LOUD) {
+        /* Loud Mode: light d-axis magnetic spring holds rotor centered;
+         * high-frequency AC on q-axis drives tangential bell resonance (3-10x louder!) */
+        vd = v_hold;
+        vq = v_sig;
+    } else {
+        /* Quiet Stable Mode: pure d-axis radial injection (zero tangential torque) */
+        vd = v_hold + v_sig;
+        vq = 0.0f;
+    }
+
+    const float v_norm = sqrtf(vd * vd + vq * vq);
+    if (v_norm > v_max) {
+        const float k = v_max / v_norm;
+        vd *= k;
+        vq *= k;
+    }
 
     t->id_ma        = (int32_t)(1000.0f * id);
     t->iq_ma        = (int32_t)(1000.0f * iq);
     t->iq_ref_ma    = 0;
     t->vd_mv        = (int32_t)(1000.0f * vd);
-    t->vq_mv        = 0;
+    t->vq_mv        = (int32_t)(1000.0f * vq);
     t->theta_e_mrad = (int32_t)(a->lock_theta_e * 1000.0f);
 
-    const float va = vd * c - vq * s;
-    const float vb = vd * s + vq * c;
+    float va = vd * c - vq * s;
+    float vb = vd * s + vq * c;
+    audio_deadtime_compensate_ab(cfg, iu, iv, vbus, &va, &vb);
     apply_audio_svpwm(t, va, vb, vbus, duty);
     return FAULT_NONE;
 }

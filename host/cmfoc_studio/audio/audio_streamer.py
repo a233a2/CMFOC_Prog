@@ -52,9 +52,10 @@ class AudioPlaybackController(QObject):
         self._playing = False
         self._paused = False
         self._axis_mask = 3
-        self._i_max_a = 0.30
-        self._dc_hold_a = 0.08
-        self._vol_pct = 80.0
+        self._i_max_a = 0.65
+        self._dc_hold_a = 0.10
+        self._vol_pct = 90.0
+        self._drive_mode = "Q"     # "Q" = Q-axis loud mode, "D" = D-axis quiet stable mode
 
         # Synth live parameters
         self._score: Optional[ParsedScore] = None
@@ -91,11 +92,13 @@ class AudioPlaybackController(QObject):
         vol_pct: Optional[float] = None,
         i_max_a: Optional[float] = None,
         dc_hold_a: Optional[float] = None,
+        drive_mode: Optional[str] = None,
         tempo_scale: Optional[float] = None,
         transpose: Optional[int] = None,
         wave_id: Optional[int] = None,
     ) -> None:
         send_vol = False
+        send_drv = False
         with self._lock:
             if vol_pct is not None:
                 self._vol_pct = max(0.0, min(100.0, float(vol_pct)))
@@ -105,6 +108,9 @@ class AudioPlaybackController(QObject):
                 send_vol = True
             if dc_hold_a is not None:
                 self._dc_hold_a = max(0.0, float(dc_hold_a))
+            if drive_mode is not None:
+                self._drive_mode = "D" if str(drive_mode).upper().startswith("D") else "Q"
+                send_drv = True
             if tempo_scale is not None:
                 self._tempo_scale = max(0.25, min(3.0, float(tempo_scale)))
             if transpose is not None:
@@ -115,9 +121,13 @@ class AudioPlaybackController(QObject):
             mask = self._axis_mask
             vp = self._vol_pct
             im = self._i_max_a
-        if playing and send_vol:
+            drv = self._drive_mode
+        if playing:
             mask_tok = "ALL" if mask == 3 else str(mask)
-            self._send_cmd(f"AUDIO VOL {mask_tok} {vp:.0f} {im:.2f}")
+            if send_vol:
+                self._send_cmd(f"AUDIO VOL {mask_tok} {vp:.0f} {im:.2f}")
+            if send_drv:
+                self._send_cmd(f"AUDIO DRIVE {mask_tok} {drv}")
 
     def start_synth(
         self,
@@ -126,12 +136,14 @@ class AudioPlaybackController(QObject):
         vol_pct: float,
         i_max_a: float,
         dc_hold_a: float,
+        drive_mode: str = "Q",
         tempo_scale: float = 1.0,
         transpose: int = 0,
-        wave_id: int = 1,
+        wave_id: int = 2,
         start_s: float = 0.0,
     ) -> None:
         self.stop(send_mcu_stop=False)
+        drv = "D" if str(drive_mode).upper().startswith("D") else "Q"
         with self._lock:
             self._mode = "SYNTH"
             self._score = score
@@ -139,6 +151,7 @@ class AudioPlaybackController(QObject):
             self._vol_pct = vol_pct
             self._i_max_a = i_max_a
             self._dc_hold_a = dc_hold_a
+            self._drive_mode = drv
             self._tempo_scale = tempo_scale
             self._transpose = transpose
             self._wave_id = wave_id & 0x03
@@ -148,7 +161,7 @@ class AudioPlaybackController(QObject):
             self._playing = True
 
         mask_tok = "ALL" if self._axis_mask == 3 else str(self._axis_mask)
-        self._send_cmd(f"AUDIO START {mask_tok} SYNTH 12000 {i_max_a:.2f} {dc_hold_a:.2f}")
+        self._send_cmd(f"AUDIO START {mask_tok} SYNTH 12000 {i_max_a:.2f} {dc_hold_a:.2f} {drv}")
         self._send_cmd(f"AUDIO VOL {mask_tok} {vol_pct:.0f} {i_max_a:.2f}")
 
         self._stop_evt.clear()
@@ -165,10 +178,12 @@ class AudioPlaybackController(QObject):
         vol_pct: float,
         i_max_a: float,
         dc_hold_a: float,
+        drive_mode: str = "Q",
         title: str = "PCM 音频",
         start_s: float = 0.0,
     ) -> None:
         self.stop(send_mcu_stop=False)
+        drv = "D" if str(drive_mode).upper().startswith("D") else "Q"
         bpf = 2 if stereo else 1
         total_frames = len(ulaw_bytes) // bpf
         dur_s = total_frames / float(max(1, sample_rate_hz))
@@ -186,6 +201,7 @@ class AudioPlaybackController(QObject):
             self._vol_pct = vol_pct
             self._i_max_a = i_max_a
             self._dc_hold_a = dc_hold_a
+            self._drive_mode = drv
             self._cur_time_s = start_frame / float(max(1, sample_rate_hz))
             self._seek_req_s = None
             self._paused = False
@@ -194,7 +210,7 @@ class AudioPlaybackController(QObject):
             self._mcu_stat_time = 0.0
 
         mask_tok = "ALL" if self._axis_mask == 3 else str(self._axis_mask)
-        self._send_cmd(f"AUDIO START {mask_tok} PCM {sample_rate_hz} {i_max_a:.2f} {dc_hold_a:.2f}")
+        self._send_cmd(f"AUDIO START {mask_tok} PCM {sample_rate_hz} {i_max_a:.2f} {dc_hold_a:.2f} {drv}")
         self._send_cmd(f"AUDIO VOL {mask_tok} {vol_pct:.0f} {i_max_a:.2f}")
 
         self._stop_evt.clear()

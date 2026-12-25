@@ -446,6 +446,14 @@ class AudioAxisStat:
         return bool(self.flags & 0x04)
 
     @property
+    def q_loud(self) -> bool:
+        return bool(self.flags & 0x10)
+
+    @property
+    def drive_name(self) -> str:
+        return "Q强音" if self.q_loud else "D稳态"
+
+    @property
     def mode_name(self) -> str:
         return AUDIO_MODE_NAMES.get(self.mode, f"?{self.mode}")
 
