@@ -89,7 +89,8 @@ typedef enum {
     AXIS_FRIC_CAL      = 7U,
     AXIS_DT_CAL        = 8U,
     AXIS_STEP_CAP      = 9U,
-    AXIS_MOTOR_ID      = 10U
+    AXIS_MOTOR_ID      = 10U,
+    AXIS_AUDIO         = 11U
 } axis_state_t;
 
 typedef enum {

@@ -1,10 +1,10 @@
 # CMFOC_Prog1.0 — CMFOC3 Official Dual-Axis FOC Firmware & Python Studio
 
 [![Official Product Page](https://img.shields.io/badge/Official%20Page-a233a2.github.io%2FCMFOC-38BDF8?style=for-the-badge&logo=githubpages&logoColor=white)](https://a233a2.github.io/CMFOC/)
-[![Release v1.7.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.7.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.7.0)
+[![Release v1.8.0](https://img.shields.io/badge/Release-CMFOC__Prog%20v1.8.0-10B981?style=for-the-badge&logo=github&logoColor=white)](https://github.com/a233a2/CMFOC_Prog/releases/tag/v1.8.0)
 
 > **Official Showcase Page:** [**https://a233a2.github.io/CMFOC/**](https://a233a2.github.io/CMFOC/) (Source repo: [`a233a2/CMFOC`](https://github.com/a233a2/CMFOC))  
-> **Latest Release:** `CMFOC_Prog v1.7.0` (Unified Protocol `v1.0`)  
+> **Latest Release:** `CMFOC_Prog v1.8.0` (Unified Protocol `v1.0`)  
 > **Hardware Targets:** `CMFOC 3.0` (`CM_FOC3_DUAL Rev A.5`, live verified) & `CMFOC 3.1` (`GD32F527RMT7`, dual 32-bit hardware ABZ + SPI0 + I2C + CAN)  
 > **Feedback Modes:** Per-Axis Configurable **Sensored (`AS5600` / `SPI0` / `ABZ`)**, **Built-in Sensorless (`SMO + PLL` / `VESC Ortega Flux Observer + PLL` / `High-Speed Six-Step Commutation`)**, and **User-Registered Custom Algorithms** (HFI, EKF, MRAS, Hall, BiSS-C, etc. via `firmware/user_algos/`) — see [**`README_FEEDBACK_PLUGIN.md`**](README_FEEDBACK_PLUGIN.md)!
 
@@ -35,7 +35,7 @@
   - Native 11-bit **MIT Impedance** frames (`0x01`/`0x02` → `0x00`) + structured query/command frames (`0x100+id` → `0x200+id`).
   - Built-in **250 Hz Colgate Passive Virtual-Coupling-Shaft** bilateral force-feedback teleop over CANable 2.0 SLCAN (`0.07 rad/s` stillness, `0.02°–0.48°` pull-in accuracy).
 - **CMFOC Studio Desktop GUI (`PySide6 + PyQtGraph` + Standalone Windows `.exe`)**
-  - "Obsidian Lab" dark precision UI with M1 Cyan / M2 Amber identity, 60 FPS oscilloscope + CSV recorder, sensored/sensorless/ABZ/SMO tuning workbench, 3-subtab calibration/FFT/step-bandwidth analyzer, live SLCAN console, and interactive CLI terminal.
+  - "Obsidian Lab" dark precision UI with M1 Cyan / M2 Amber identity, 60 FPS oscilloscope + CSV recorder, interactive FOC block diagram, sensored/sensorless/ABZ/SMO/FLUX/SIXSTEP tuning workbench, 3-subtab calibration/FFT/step-bandwidth analyzer, live SLCAN console, **Motor Audio / Singing Workbench (`🎵 电机发声`: MIDI/RTTTL dual-motor polyphonic duet, zero-ffmpeg MP3/WAV/FLAC/M4A direct Motor-Speaker streaming & melody extraction, 2-octave mouse/keyboard virtual piano, and 120–3200 Hz acoustic resonance sweep)**, and interactive CLI terminal.
 - **Turnkey EIDE 4.1 + VS Code Environment**
   - Open `CMFOC_Prog.code-workspace` in VS Code with **EIDE 4.1** — includes all 4 targets (`CMFOC30_Release`, `CMFOC30_Debug`, `CMFOC31_Release`, `CMFOC31_Debug`) with OpenOCD + DAPLink flashing.
 

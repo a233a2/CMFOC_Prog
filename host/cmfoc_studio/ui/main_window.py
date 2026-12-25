@@ -31,6 +31,7 @@ from ..protocol.constants import (
     parse_hpmode_reply,
 )
 from ..protocol.uart_link import UartLink, list_uart_ports
+from .tabs.audio_tab import AudioTab
 from .tabs.calibration_tab import CalibrationTab
 from .tabs.can_tab import CanTab
 from .tabs.console_tab import ConsoleTab
@@ -59,6 +60,7 @@ class MainWindow(QMainWindow):
         self._uart.connected_changed.connect(self._on_uart_conn)
         self._uart.line_received.connect(self._on_ascii_line)
         self._uart.telem_batch.connect(self._on_telem_batch)
+        self._uart.audio_stat_received.connect(self._on_audio_stat)
         self._uart.stats_updated.connect(self._on_link_stats)
 
         self._last_hud_update = 0.0
@@ -114,12 +116,14 @@ class MainWindow(QMainWindow):
         self.tab_tune = TuningTab(self._send_cmd, on_toggle_hp=self._on_toggle_hp_mode)
         self.tab_cal = CalibrationTab(self._send_cmd)
         self.tab_can = CanTab(self._send_cmd)
+        self.tab_audio = AudioTab(self._send_cmd, self._uart.send_raw_bytes)
         self.tab_con = ConsoleTab(self._send_cmd)
 
         self._tabs.addTab(self.tab_dash, "⚡ 实时监控与示波器")
         self._tabs.addTab(self.tab_tune, "🎛 电机配置与调参")
         self._tabs.addTab(self.tab_cal,  "🧭 校准与补偿")
         self._tabs.addTab(self.tab_can,  "🔗 CAN 总线与 MIT")
+        self._tabs.addTab(self.tab_audio, "🎵 电机发声")
         self._tabs.addTab(self.tab_con,  "🖥 诊断与终端")
         root.addWidget(self._tabs, 1)
 
@@ -284,6 +288,7 @@ class MainWindow(QMainWindow):
             # Query board identity, parameters, CAN state, then start binary telemetry stream
             QTimer.singleShot(80, self._init_handshake)
         else:
+            self.tab_audio.stop_all_audio(send_mcu_stop=False)
             self._save_pending = False
             self._save_timeout_timer.stop()
             self._hp_apply_preset_pending = False
@@ -453,6 +458,7 @@ class MainWindow(QMainWindow):
         self._trigger_estop()
 
     def _trigger_estop(self) -> None:
+        self.tab_audio.stop_all_audio(send_mcu_stop=False)
         self._uart.send_command("STOP ALL")
         self.tab_con.append_line("[E-STOP] Sent STOP ALL")
 
@@ -477,10 +483,15 @@ class MainWindow(QMainWindow):
         self.tab_tune.handle_ascii_line(line)
         self.tab_cal.handle_ascii_line(line)
         self.tab_can.handle_ascii_line(line)
+        self.tab_audio.handle_ascii_line(line)
+
+    def _on_audio_stat(self, stat) -> None:
+        self.tab_audio.on_audio_stat(stat)
 
     def _on_telem_batch(self, batch: List[BoardTelemetry]) -> None:
         self.tab_dash.on_telemetry_batch(batch)
         last = batch[-1]
+        self.tab_audio.on_telemetry(last)
         self.tab_cal.update_sensor_types(last.axes[0].sensor_type, last.axes[1].sensor_type)
         if (last.host_time - self._last_hud_update) >= 0.15:
             self._last_hud_update = last.host_time
@@ -707,5 +718,6 @@ class MainWindow(QMainWindow):
             self._update_worker.wait(1000)
         self.tab_dash.scope.stop_csv()
         self.tab_can.shutdown()
+        self.tab_audio.shutdown()
         self._uart.disconnect_port()
         super().closeEvent(event)

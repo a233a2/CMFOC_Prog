@@ -13,6 +13,10 @@ SYNC_0 = 0xAA
 SYNC_1 = 0xBB
 TYPE_TELEM_DUAL = 0x01
 TELEM_PAYLOAD_LEN = 96
+TYPE_AUDIO_PCM = 0x10
+TYPE_AUDIO_SYNTH = 0x11
+TYPE_AUDIO_STAT = 0x12
+AUDIO_STAT_PAYLOAD_LEN = 20
 
 DEFAULT_UART_BAUD = 1500000
 UART_BAUD_CHOICES = [1500000, 1000000, 921600, 460800, 115200]
@@ -29,6 +33,21 @@ STATE_NAMES = {
     8: "DT_CAL",
     9: "STEP_CAP",
     10: "MOTOR_ID",
+    11: "AUDIO",
+}
+
+AUDIO_MODE_NAMES = {
+    0: "OFF",
+    1: "SYNTH",
+    2: "PCM",
+    3: "DEMO",
+}
+
+AUDIO_WAVE_NAMES = {
+    0: "正弦 SIN",
+    1: "三角 TRI",
+    2: "方波 SQR",
+    3: "锯齿 SAW",
 }
 
 MODE_NAMES = {
@@ -399,3 +418,79 @@ def parse_hpmode_reply(line: str) -> dict[str, str]:
             k, v = tok.split("=", 1)
             out[k] = v
     return out
+
+
+AUDIO_STAT_STRUCT = struct.Struct("<IBBBBHHBBBBHH")
+assert AUDIO_STAT_STRUCT.size == AUDIO_STAT_PAYLOAD_LEN
+
+
+@dataclass(slots=True)
+class AudioAxisStat:
+    mode: int
+    fill_pct: int
+    voices: int
+    flags: int
+    underruns: int
+    peak_ma: int
+
+    @property
+    def active(self) -> bool:
+        return bool(self.flags & 0x01)
+
+    @property
+    def prebuf_ready(self) -> bool:
+        return bool(self.flags & 0x02)
+
+    @property
+    def agc_active(self) -> bool:
+        return bool(self.flags & 0x04)
+
+    @property
+    def mode_name(self) -> str:
+        return AUDIO_MODE_NAMES.get(self.mode, f"?{self.mode}")
+
+
+@dataclass(slots=True)
+class AudioStatusFrame:
+    host_time: float
+    uptime_ms: int
+    axes: tuple[AudioAxisStat, AudioAxisStat]
+
+
+def unpack_audio_stat(payload: bytes, host_time: float) -> AudioStatusFrame:
+    vals = AUDIO_STAT_STRUCT.unpack(payload)
+    ax0 = AudioAxisStat(vals[1], vals[2], vals[3], vals[4], vals[5], vals[6])
+    ax1 = AudioAxisStat(vals[7], vals[8], vals[9], vals[10], vals[11], vals[12])
+    return AudioStatusFrame(host_time=host_time, uptime_ms=vals[0], axes=(ax0, ax1))
+
+
+def pack_bin_frame(ptype: int, payload: bytes) -> bytes:
+    """Pack a Host -> MCU 0xAA 0xBB CRC-16/CCITT binary frame."""
+    if len(payload) > 240:
+        raise ValueError(f"Binary frame payload too large: {len(payload)} > 240")
+    hdr = bytes([PROTO_VER_BYTE, ptype & 0xFF, len(payload)])
+    crc = crc16_ccitt(hdr + payload)
+    return bytes([SYNC_0, SYNC_1]) + hdr + payload + struct.pack("<H", crc)
+
+
+def pack_audio_pcm_frame(axis_mask: int, stereo: bool, seq: int, ulaw_bytes: bytes) -> bytes:
+    """Pack a TYPE_AUDIO_PCM (0x10) u-law audio chunk (<= 236 sample bytes)."""
+    if len(ulaw_bytes) > 236:
+        raise ValueError("PCM chunk exceeds 236 bytes")
+    hdr = struct.pack("<BBH", axis_mask & 0x03, 1 if stereo else 0, seq & 0xFFFF)
+    return pack_bin_frame(TYPE_AUDIO_PCM, hdr + ulaw_bytes)
+
+
+def pack_audio_synth_frame(
+    axis_mask: int,
+    voices: list[tuple[float, float, int]],
+    flags: int = 0,
+) -> bytes:
+    """Pack a TYPE_AUDIO_SYNTH (0x11) multi-voice update (up to 6 voices)."""
+    clipped = voices[:6]
+    buf = bytearray(struct.pack("<BBBB", axis_mask & 0x03, len(clipped), flags & 0xFF, 0))
+    for freq_hz, amp_01, wave in clipped:
+        f_dhz = max(300, min(65000, int(round(freq_hz * 10.0))))
+        amp_pm = max(0, min(1000, int(round(amp_01 * 1000.0))))
+        buf.extend(struct.pack("<HHBB", f_dhz, amp_pm, int(wave) & 0x03, 0))
+    return pack_bin_frame(TYPE_AUDIO_SYNTH, bytes(buf))

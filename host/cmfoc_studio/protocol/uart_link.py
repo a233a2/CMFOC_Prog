@@ -12,13 +12,18 @@ import serial.tools.list_ports
 from PySide6.QtCore import QObject, Signal
 
 from .constants import (
+    AUDIO_STAT_PAYLOAD_LEN,
+    AudioStatusFrame,
     BoardTelemetry,
     PROTO_VER_BYTE,
     SYNC_0,
     SYNC_1,
     TELEM_PAYLOAD_LEN,
+    TYPE_AUDIO_STAT,
     TYPE_TELEM_DUAL,
     crc16_ccitt,
+    pack_bin_frame,
+    unpack_audio_stat,
     unpack_telem_payload,
 )
 
@@ -49,12 +54,19 @@ class HybridParser:
         self.crc_errors = 0
         self.seq_gaps = 0
         self._last_seq: Optional[int] = None
+        self.audio_stats: List[AudioStatusFrame] = []
 
     def reset(self) -> None:
         self._buf.clear()
         self.crc_errors = 0
         self.seq_gaps = 0
         self._last_seq = None
+        self.audio_stats.clear()
+
+    def pop_audio_stats(self) -> List[AudioStatusFrame]:
+        out = list(self.audio_stats)
+        self.audio_stats.clear()
+        return out
 
     def feed(self, data: bytes, now: float) -> Tuple[List[str], List[BoardTelemetry]]:
         self._buf.extend(data)
@@ -84,19 +96,19 @@ class HybridParser:
                 del self._buf[:total]
                 rx_crc = raw[-2] | (raw[-1] << 8)
                 calc_crc = crc16_ccitt(raw[2:-2])
-                if (
-                    rx_crc == calc_crc
-                    and ver == PROTO_VER_BYTE
-                    and ptype == TYPE_TELEM_DUAL
-                    and plen == TELEM_PAYLOAD_LEN
-                ):
-                    t = unpack_telem_payload(raw[5:-2], now)
-                    if self._last_seq is not None:
-                        diff = (t.seq - self._last_seq) & 0xFFFFFFFF
-                        if diff > 1:
-                            self.seq_gaps += diff - 1
-                    self._last_seq = t.seq
-                    frames.append(t)
+                if rx_crc == calc_crc and ver == PROTO_VER_BYTE:
+                    if ptype == TYPE_TELEM_DUAL and plen == TELEM_PAYLOAD_LEN:
+                        t = unpack_telem_payload(raw[5:-2], now)
+                        if self._last_seq is not None:
+                            diff = (t.seq - self._last_seq) & 0xFFFFFFFF
+                            if diff > 1:
+                                self.seq_gaps += diff - 1
+                        self._last_seq = t.seq
+                        frames.append(t)
+                    elif ptype == TYPE_AUDIO_STAT and plen == AUDIO_STAT_PAYLOAD_LEN:
+                        self.audio_stats.append(unpack_audio_stat(raw[5:-2], now))
+                    else:
+                        self.crc_errors += 1
                 else:
                     self.crc_errors += 1
             else:
@@ -126,6 +138,7 @@ class UartLink(QObject):
     connected_changed = Signal(bool, str)
     line_received = Signal(str)
     telem_batch = Signal(list)
+    audio_stat_received = Signal(object)
     stats_updated = Signal(float, int, int, int)  # fps, crc_err, seq_gaps, rx_kbps
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
@@ -133,7 +146,7 @@ class UartLink(QObject):
         self._ser: Optional[serial.Serial] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
-        self._tx_q: queue.Queue[bytes] = queue.Queue(maxsize=256)
+        self._tx_q: queue.Queue[bytes] = queue.Queue(maxsize=1024)
         self._parser = HybridParser()
         self._port = ""
         self._baud = 1500000
@@ -202,6 +215,18 @@ class UartLink(QObject):
         except queue.Full:
             pass
 
+    def send_raw_bytes(self, data: bytes) -> bool:
+        if not self.is_connected or not data:
+            return False
+        try:
+            self._tx_q.put_nowait(data)
+            return True
+        except queue.Full:
+            return False
+
+    def send_binary_frame(self, ptype: int, payload: bytes) -> bool:
+        return self.send_raw_bytes(pack_bin_frame(ptype, payload))
+
     def _io_loop(self) -> None:
         ser = self._ser
         assert ser is not None
@@ -240,6 +265,8 @@ class UartLink(QObject):
                 lines, frames = self._parser.feed(chunk, now)
                 for ln in lines:
                     self.line_received.emit(ln)
+                for ast in self._parser.pop_audio_stats():
+                    self.audio_stat_received.emit(ast)
                 if frames:
                     pending_frames.extend(frames)
                     stat_frames += len(frames)

@@ -8,6 +8,7 @@
 #include "enc_abz.h"
 #include "enc_as5600.h"
 #include "enc_spi.h"
+#include "foc_audio.h"
 #include "foc_axis.h"
 #include "foc_comp.h"
 #include "foc_feedback.h"
@@ -88,6 +89,8 @@ static void begin_bootstrap(drive_axis_t *d, uint32_t target_state)
         foc_fric_start(&d->foc);
     } else if (target_state == AXIS_DT_CAL) {
         foc_dt_start(&d->foc);
+    } else if (target_state == AXIS_AUDIO) {
+        foc_audio_on_enter_axis((uint8_t)d->idx, &d->foc);
     } else {
         foc_axis_reset_controllers(&d->foc);
     }
@@ -175,6 +178,9 @@ void app_drive_on_adc_20k(unsigned idx, const bsp_adc_sample_t *s)
         } else if (act == PENDING_MOTORID) {
             d->pending = PENDING_NONE;
             begin_bootstrap(d, AXIS_MOTOR_ID);
+        } else if (act == PENDING_AUDIO) {
+            d->pending = PENDING_NONE;
+            begin_bootstrap(d, AXIS_AUDIO);
         } else if (act == PENDING_START) {
             d->pending = PENDING_NONE;
             begin_bootstrap(d, AXIS_RUN);
@@ -189,6 +195,9 @@ void app_drive_on_adc_20k(unsigned idx, const bsp_adc_sample_t *s)
         d->pending = PENDING_NONE;
         if ((t->state == AXIS_STEP_CAP) && (g_stepcap.axis_idx == idx)) {
             g_stepcap.active = 0U;
+        }
+        if (t->state == AXIS_AUDIO) {
+            foc_audio_on_stop_axis((uint8_t)idx);
         }
         app_axis_bridge_off(d);
         t->state          = AXIS_READY;

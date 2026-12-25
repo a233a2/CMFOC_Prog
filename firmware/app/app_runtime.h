@@ -24,6 +24,7 @@
 #define PENDING_DTCAL       7U
 #define PENDING_STEPCAP     8U
 #define PENDING_MOTORID     9U
+#define PENDING_AUDIO       10U
 
 typedef struct {
     uint32_t     magic;

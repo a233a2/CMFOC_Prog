@@ -10,9 +10,9 @@
 #define CMFOC_RELEASE_TAG       "CMFOC_Prog1.0"
 
 #define CMFOC_FW_MAJOR          1U
-#define CMFOC_FW_MINOR          7U
+#define CMFOC_FW_MINOR          8U
 #define CMFOC_FW_PATCH          0U
-#define CMFOC_FW_VERSION_STR    "1.7.0"
+#define CMFOC_FW_VERSION_STR    "1.8.0"
 
 /* Unified protocol version: major in high nibble (1), minor in low nibble (0) */
 #define CMFOC_PROTO_MAJOR       1U

@@ -9,6 +9,7 @@
 #include "bsp_board.h"
 #include "bsp_pwm_adc.h"
 #include "bsp_uart.h"
+#include "foc_audio.h"
 #include "foc_math.h"
 #include "foc_motor_id.h"
 #include "foc_stepcap.h"
@@ -19,6 +20,7 @@ static telem_mode_t g_telem_mode       = TELEM_OFF;
 static uint32_t     g_telem_hz         = 200U;
 static uint32_t     g_telem_seq        = 0U;
 static uint32_t     g_last_telem_t1    = 0U;
+static uint32_t     g_last_audio_ms    = 0U;
 
 /* Non-blocking UART dump pumps (zero tx_drops, zero 2 kHz jitter) */
 static bool         g_cog_dump_active  = false;
@@ -213,6 +215,8 @@ void app_telem_poll_events(void)
                 "EVENT ID_FAIL M%u step=%u code=%u msg=%s\r\n",
                 i + 1U, (unsigned)m->err_step, (unsigned)m->err_code,
                 foc_motor_id_err_name(m->err_code));
+        } else if (evt == FOC_EVT_AUDIO_DONE) {
+            (void)snprintf(msg, sizeof(msg), "EVENT AUDIO_DONE M%u\r\n", i + 1U);
         } else {
             msg[0] = '\0';
         }
@@ -268,6 +272,24 @@ void app_telem_poll_dumps(void)
 
 void app_telem_poll_stream(uint32_t now_ms)
 {
+    /* 50 Hz audio buffer watermark & voice status feedback while Motor Audio is active */
+    if (foc_audio_any_active() && ((uint32_t)(now_ms - g_last_audio_ms) >= 20U)) {
+        g_last_audio_ms = now_ms;
+        proto_audio_stat_payload_t ap;
+        ap.uptime_ms = now_ms;
+        for (unsigned i = 0U; i < 2U; ++i) {
+            foc_audio_axis_stat_t st;
+            foc_audio_get_stat((uint8_t)i, &st);
+            ap.ax[i].mode      = st.mode;
+            ap.ax[i].fill_pct  = st.fill_pct;
+            ap.ax[i].voices    = st.voices;
+            ap.ax[i].flags     = st.flags;
+            ap.ax[i].underruns = st.underruns;
+            ap.ax[i].peak_ma   = st.peak_ma;
+        }
+        (void)proto_uart_send_audio_stat(&ap);
+    }
+
     if (g_telem_mode == TELEM_OFF) { return; }
 
     const uint32_t t1_cur = bsp_timer1_ticks();

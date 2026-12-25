@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "bsp_board.h"
+#include "foc_audio.h"
 #include "foc_comp.h"
 #include "foc_feedback.h"
 #include "foc_math.h"
@@ -177,6 +178,7 @@ axis_fault_t foc_axis_step_2k(foc_axis_t *ax,
      * locked-rotor DT/CUR step, or encoderless/STATIC MOTOR_ID! */
     const bool locked_cur_state = (t->state == AXIS_BOOTSTRAP) ||
                                   (t->state == AXIS_DT_CAL) ||
+                                  (t->state == AXIS_AUDIO) ||
                                   ((t->state == AXIS_STEP_CAP) &&
                                    (g_stepcap.axis_idx == ax->axis_idx) &&
                                    ((g_stepcap.kind == (uint8_t)STEP_KIND_CUR_D) ||
@@ -536,6 +538,10 @@ axis_fault_t foc_axis_step_20k(foc_axis_t *ax,
     uint8_t sl_stage     = (uint8_t)FOC_FB_STAGE_IDLE;
     uint8_t sl_out_flags = 0U;
     bool    voltage_open = false;
+
+    if (t->state == AXIS_AUDIO) {
+        return foc_audio_step_20k(ax, t, iu, iv, vbus, duty, done_evt);
+    }
 
     if (t->state == AXIS_MOTOR_ID) {
         float va = 0.0f, vb = 0.0f;
@@ -922,7 +928,7 @@ const char *foc_state_name(uint32_t st)
 {
     static const char *const names[] = {
         "CAL_ADC", "READY", "BOOT", "ENC_CAL", "RUN", "FAULT",
-        "COG_CAL", "FRIC_CAL", "DT_CAL", "STEP_CAP", "MOTOR_ID"
+        "COG_CAL", "FRIC_CAL", "DT_CAL", "STEP_CAP", "MOTOR_ID", "AUDIO"
     };
     return (st < (sizeof(names) / sizeof(names[0]))) ? names[st] : "?";
 }

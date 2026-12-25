@@ -51,6 +51,7 @@ try {
         --specpath $work `
         @extraBinArgs `
         --hidden-import PySide6.QtSvg `
+        --hidden-import PySide6.QtMultimedia `
         --hidden-import PySide6.QtOpenGL `
         --hidden-import PySide6.QtOpenGLWidgets `
         --hidden-import pyqtgraph `

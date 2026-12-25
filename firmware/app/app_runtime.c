@@ -1,6 +1,7 @@
 #include "app_runtime.h"
 
 #include "bsp_pwm_adc.h"
+#include "foc_audio.h"
 #include "foc_axis.h"
 #include "foc_stepcap.h"
 
@@ -25,6 +26,7 @@ void app_runtime_init(void)
     foc_axis_init(&g_drv[0].foc, 0U);
     foc_axis_init(&g_drv[1].foc, 1U);
     foc_stepcap_reset();
+    foc_audio_init();
 }
 
 void app_axis_bridge_off(drive_axis_t *d)
@@ -36,6 +38,7 @@ void app_axis_bridge_off(drive_axis_t *d)
 void app_trip_axis(drive_axis_t *d, axis_fault_t reason)
 {
     app_axis_bridge_off(d);
+    foc_audio_on_stop_axis((uint8_t)d->idx);
     g_board.ax[d->idx].fault = (uint32_t)reason;
     g_board.ax[d->idx].state = AXIS_FAULT;
     d->pending               = PENDING_NONE;
@@ -78,7 +81,7 @@ bool app_any_bridge_active(void)
             (st == AXIS_BOOTSTRAP) || (st == AXIS_ENC_CAL) ||
             (st == AXIS_COG_CAL)   || (st == AXIS_FRIC_CAL) ||
             (st == AXIS_DT_CAL)    || (st == AXIS_STEP_CAP) ||
-            (st == AXIS_MOTOR_ID)) {
+            (st == AXIS_MOTOR_ID)  || (st == AXIS_AUDIO)) {
             return true;
         }
     }

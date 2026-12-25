@@ -4,6 +4,7 @@
 
 #include "app_can_bridge.h"
 #include "app_cli.h"
+#include "app_cli_audio.h"
 #include "app_drive.h"
 #include "app_runtime.h"
 #include "app_supervisor.h"
@@ -44,6 +45,7 @@ int main(void)
 
     bsp_pwm_adc_init(app_drive_on_adc_20k, board_cfg.pwm_hz, board_cfg.deadtime_ns);
     bsp_uart_init(BSP_UART_DEFAULT_BAUD);
+    proto_uart_set_bin_rx_cb(app_cli_audio_on_bin_frame);
     enc_as5600_init();
     foc_fb_init_hardware_all();
     foc_fb_sync_all_models(0U, &g_drv[0].foc.cfg);

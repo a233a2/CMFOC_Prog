@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "app_can_bridge.h"
+#include "app_cli_audio.h"
 #include "app_cli_cal.h"
 #include "app_cli_cfg.h"
 #include "app_cli_reply.h"
@@ -371,6 +372,8 @@ static void handle_cli(char *cmd, uint32_t now_ms)
     } else if (app_cli_cfg_try_handle(s)) {
         return;
     } else if (app_cli_cal_try_handle(s)) {
+        return;
+    } else if (app_cli_audio_try_handle(s)) {
         return;
     } else {
         (void)bsp_uart_puts("ERR UNKNOWN (try HELP)\r\n");

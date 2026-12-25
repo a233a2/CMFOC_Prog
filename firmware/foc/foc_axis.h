@@ -34,6 +34,7 @@ typedef struct {
 #define FOC_EVT_STEP_DONE   7U
 #define FOC_EVT_MID_DONE    8U
 #define FOC_EVT_MID_FAIL    9U
+#define FOC_EVT_AUDIO_DONE  10U
 
 typedef struct foc_axis_s {
     uint8_t         axis_idx;

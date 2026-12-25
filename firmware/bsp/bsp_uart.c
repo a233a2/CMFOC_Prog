@@ -4,7 +4,7 @@
 
 #include "bsp_board.h"
 
-#define UART_RX_SIZE  1024U /* power of 2: hardware circular DMA0 CH1 RX ring */
+#define UART_RX_SIZE  4096U /* power of 2: hardware circular DMA0 CH1 RX ring (27 ms @ 1.5 Mbps) */
 #define UART_RX_MASK  (UART_RX_SIZE - 1U)
 #define UART_TX_SIZE  8192U /* power of 2: IRQ-driven TX ring for binary telemetry + CLI */
 #define UART_TX_MASK  (UART_TX_SIZE - 1U)
